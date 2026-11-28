@@ -1136,7 +1136,7 @@ index 0e77368..5db10b6 100644
  	.lgVmLastPhys = -1,
  	.lgPhysMapBase = -1,
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 07143d5..123cd81 100644
+index 07143d5..921c7f9 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -2038,52 +2038,37 @@ ml_static_protect(
@@ -1215,6 +1215,17 @@ index 07143d5..123cd81 100644
  	}
  
  
+@@ -2708,8 +2693,10 @@ _enable_virtual_timer(void)
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
+ 	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
++#if !defined(XNU_VIRTUAL_TIMER_ONLY) || !XNU_VIRTUAL_TIMER_ONLY
+ 	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+ 	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++#endif
+ #if HAS_APPLE_GENERIC_TIMER
+ 	__builtin_arm_wsr64("S3_1_C15_C13_4", CNTP_CTL_EL0_IMASKED);
+ #endif
 diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
 index 864fb20..cd6dc8c 100644
 --- a/osfmk/arm64/machine_routines_asm.s
@@ -1641,10 +1652,10 @@ index 34de1af..f6188bb 100644
  	kernel_map = vm_map_create_options(pmap_kernel(),
  	    VM_MIN_KERNEL_AND_KEXT_ADDRESS,
 diff --git a/pexpert/pexpert/arm64/VMAPPLE.h b/pexpert/pexpert/arm64/VMAPPLE.h
-index 08b3578..e4a167a 100644
+index 08b3578..2c856c4 100644
 --- a/pexpert/pexpert/arm64/VMAPPLE.h
 +++ b/pexpert/pexpert/arm64/VMAPPLE.h
-@@ -45,11 +45,21 @@
+@@ -45,11 +45,23 @@
  #define HAS_ARM_FEAT_PAN3         1
  
  #define __ARM_PAN_AVAILABLE__     1
@@ -1661,6 +1672,8 @@ index 08b3578..e4a167a 100644
 +#undef  __ARM_16K_PG__
 +/* Virtual CPU: no Apple implementation-defined CPU_OVRD/IPI registers. */
 +#define NO_CPU_OVRD               1
++/* Guests run on the virtual timer; hypervisors may fault EL1 physical-timer access. */
++#define XNU_VIRTUAL_TIMER_ONLY    1
  #define __ARM_RANGE_TLBI__        1
  
  #define ARM_PARAMETERIZED_PMAP    1
