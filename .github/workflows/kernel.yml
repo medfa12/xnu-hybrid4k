@@ -69,7 +69,7 @@ jobs:
             sed -i '' 's/make install -j8 /make install -j1 -k CWARNFLAGS_STD=-w CXXWARNFLAGS_STD=-w /' build.sh
             bash build.sh > build-${{ matrix.variant }}-serial.log 2>&1 || true
             mkdir -p out
-            perl -pe 's/\e\[[0-9;]*m//g' build-${{ matrix.variant }}-serial.log | grep -a -v 'patch' | grep -a -B3 -A8 -E "error:|Undefined symbols|duplicate symbol" | head -3000 > out/serial-errors.txt || true
+            perl -pe 's/\e\[[0-9;]*m//g' build-${{ matrix.variant }}-serial.log | grep -a -v "Skipping patch" | grep -a -B3 -A40 -E "error:|Undefined symbols|duplicate symbol" | head -3000 > out/serial-errors.txt || true
             head -300 out/serial-errors.txt
             gzip -c build-${{ matrix.variant }}-serial.log > out/build-serial.log.gz || true
             exit 1

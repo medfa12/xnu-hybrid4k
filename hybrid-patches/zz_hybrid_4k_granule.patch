@@ -26,18 +26,25 @@ index 69219cc..6d74c05 100644
  #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
  #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
-index e37762b..b2ffcac 100644
+index e37762b..22b4f69 100644
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
-@@ -1151,8 +1151,10 @@ LD_KERNEL_LIBS	   = -lcc_kext
+@@ -1151,8 +1151,17 @@ LD_KERNEL_LIBS	   = -lcc_kext
  LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel
  
  # Link binary support library
-+# The machine layer (nos_arm_asm/nos_arm_pmap) is built from source here, so the
-+# prebuilt board library only resolves symbols the source does not define.
++# The machine layer (nos_arm_asm/nos_arm_pmap) is built from source here. Link a copy
++# of the prebuilt board library with those members removed, so it only supplies the
++# closed objects (machine_routines_nos, amcc_rorgn_*, sart, dart, uat, sptm_stubs, ...).
  ifneq ($(CURRENT_MACHINE_CONFIG),NONE)
 -        LDFLAGS_KERNEL_ONLY += -rdynamic -Wl,-force_load,$(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a
-+        LDFLAGS_KERNEL_ONLY += -rdynamic $(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a
++BOARD_LIB_SRC := $(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a
++BOARD_LIB_NOS := $(OBJROOT)/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).closed-only.a
++BOARD_LIB_SOURCE_MEMBERS := caches_asm.o pinst.o cswitch.o pmap.o pmap_cs.o pmap_data.o pmap_iommu.o \n	pmap_misc.o pmap_ppl_interface.o pcb.o locore.o gxf_exceptions.o machine_routines_asm.o \n	machine_routines_apple.o start.o
++ifneq ($(wildcard $(BOARD_LIB_SRC)),)
++$(shell [ -f "$(BOARD_LIB_NOS)" ] || { mkdir -p "$(OBJROOT)" && cp -f "$(BOARD_LIB_SRC)" "$(BOARD_LIB_NOS).tmp" && \n	ar d "$(BOARD_LIB_NOS).tmp" $(BOARD_LIB_SOURCE_MEMBERS) && ranlib "$(BOARD_LIB_NOS).tmp" && mv -f "$(BOARD_LIB_NOS).tmp" "$(BOARD_LIB_NOS)"; })
++        LDFLAGS_KERNEL_ONLY += -rdynamic -Wl,-force_load,$(BOARD_LIB_NOS)
++endif
  endif
  
  #
