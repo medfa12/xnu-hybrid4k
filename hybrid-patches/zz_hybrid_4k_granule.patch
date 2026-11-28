@@ -453,6 +453,50 @@ index 9c758b0..a497102 100644
  
  	/**
  	 * There should be one PTD per page table (times 2 since we want twice the
+diff --git a/osfmk/arm/pmap/pmap_iommu.c b/osfmk/arm/pmap/pmap_iommu.c
+index 273d69b..1f6fd68 100644
+--- a/osfmk/arm/pmap/pmap_iommu.c
++++ b/osfmk/arm/pmap/pmap_iommu.c
+@@ -31,3 +31,39 @@
+  * Placeholder for pmap IOMMU functionality. Eventually all code relating to the
+  * IOMMU extensions will be placed into this file.
+  */
++
++#if defined(VMAPPLE) && !XNU_MONITOR && !CONFIG_SPTM
++/*
++ * The exported pmap IOMMU KPIs (config/Private.arm64.exports) are implemented only in
++ * Apple's closed pmap. A VMAPPLE guest has no DART/SART behind them and none of its
++ * kexts import them, so the source-built machine layer provides refusing entry points.
++ */
++kern_return_t pmap_iommu_init(void);
++kern_return_t pmap_iommu_map(void);
++kern_return_t pmap_iommu_unmap(void);
++kern_return_t pmap_iommu_ioctl(void);
++
++kern_return_t
++pmap_iommu_init(void)
++{
++	return KERN_NOT_SUPPORTED;
++}
++
++kern_return_t
++pmap_iommu_map(void)
++{
++	return KERN_NOT_SUPPORTED;
++}
++
++kern_return_t
++pmap_iommu_unmap(void)
++{
++	return KERN_NOT_SUPPORTED;
++}
++
++kern_return_t
++pmap_iommu_ioctl(void)
++{
++	return KERN_NOT_SUPPORTED;
++}
++#endif /* VMAPPLE && !XNU_MONITOR && !CONFIG_SPTM */
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 index 756af52..0315215 100644
 --- a/osfmk/arm64/arm_vm_init.c
@@ -960,6 +1004,35 @@ index 756af52..0315215 100644
  	}
  
  
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index 1588830..446731d 100644
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -354,6 +354,24 @@ LEXT(CleanPoC_DcacheRegion_Force)
+ 	b		EXT(CleanPoC_DcacheRegion_internal)
+ #endif /* APPLE_ARM64_ARCH_FAMILY */
+ 
++#if defined(VMAPPLE)
++/*
++ *	CleanPoC_DcacheRegion_Force_nopreempt[_nohid](vm_offset_t va, size_t length)
++ *
++ *		Apple silicon toggles implementation-defined HID bits around a forced clean;
++ *		a virtual CPU has none, so these are the plain clean to PoC (caller already
++ *		has preemption disabled).
++ */
++	.text
++	.align 2
++	.globl EXT(CleanPoC_DcacheRegion_Force_nopreempt)
++	.globl EXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++LEXT(CleanPoC_DcacheRegion_Force_nopreempt)
++LEXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++	ARM64_PROLOG
++	b		EXT(CleanPoC_DcacheRegion_internal)
++#endif /* VMAPPLE */
++
+ /*
+  *	void FlushPoC_Dcache(void)
+  *
 diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
 index 43b73c0..8fc5152 100644
 --- a/osfmk/arm64/genassym.c
