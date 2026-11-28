@@ -1,0 +1,78 @@
+name: VMAPPLE kernel
+
+# Builds only open-source xnu (apple-oss-distributions) for MACHINE_CONFIG=VMAPPLE.
+# No Apple binaries are uploaded: the artifact is the xnu kernel Mach-O built here
+# and the build log. Kernel collections are assembled elsewhere.
+
+on:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: JSON list of variants to build (stock, hybrid)
+        required: true
+        default: '["stock","hybrid"]'
+      kernel_config:
+        description: KERNEL_CONFIG
+        required: true
+        default: DEVELOPMENT
+  push:
+    branches: [main]
+    paths: ["hybrid-patches/**", ".github/workflows/kernel.yml", "build.sh", "patches/**"]
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(github.event.inputs.variants || '["stock"]') }}
+    env:
+      MACOS_VERSION: "26.5"
+      MACHINE_CONFIG: VMAPPLE
+      KERNEL_CONFIG: ${{ github.event.inputs.kernel_config || 'DEVELOPMENT' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          brew tap blacktop/tap
+          brew trust blacktop/tap || true
+          brew install bash gum jq blacktop/tap/ipsw
+          ls -d /Applications/Xcode_26*.app
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -version
+          sw_vers
+
+      - name: Hybrid patch series
+        if: matrix.variant == 'hybrid'
+        run: |
+          mkdir -p patches/26.5
+          cp patches/26.0/* patches/26.5/
+          cp hybrid-patches/*.patch patches/26.5/
+          ls -l patches/26.5
+
+      - name: Build
+        run: |
+          set -o pipefail
+          bash -x build.sh 2>&1 | tee build-${{ matrix.variant }}.log
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p out
+          cp build-${{ matrix.variant }}.log out/ || true
+          cp fakeroot/System/Library/Kernels/kernel.* out/ 2>/dev/null || true
+          grep -n -E "error:|Error [0-9]+|static_assert|#error" build-${{ matrix.variant }}.log | head -400 > out/errors-${{ matrix.variant }}.txt || true
+          (cd out && shasum -a 256 * > SHA256SUMS) || true
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-vmapple-${{ matrix.variant }}-${{ env.KERNEL_CONFIG }}
+          path: out/
