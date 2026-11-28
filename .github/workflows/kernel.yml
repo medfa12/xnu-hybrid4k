@@ -64,6 +64,24 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
+          bash build.sh > build-${{ matrix.variant }}.log 2>&1 || (tail -200 build-${{ matrix.variant }}.log; grep -a -E "error:|Undefined symbols|duplicate symbol" -A3 build-${{ matrix.variant }}.log | head -300; exit 1)
+
+      - name: KDK board library census
+        if: always()
+        run: |
+          mkdir -p out
+          L=$(ls /Library/Developer/KDKs/*/System/Library/KernelSupport/libVMAPPLE.os.${KERNEL_CONFIG}.a 2>/dev/null | head -1)
+          echo "board library: $L"
+          if [ -n "$L" ]; then
+            ar -t "$L" | tee out/board-lib-members.txt
+            xcrun nm -gU "$L" > out/board-lib-defined.txt || true
+            wc -l out/board-lib-defined.txt
+          fi
+
+      - name: Build (unused)
+        if: false
+        run: |
+          set -o pipefail
           bash build.sh > build-${{ matrix.variant }}.log 2>&1 || (tail -200 build-${{ matrix.variant }}.log; exit 1)
 
       - name: Hybrid patch applied
