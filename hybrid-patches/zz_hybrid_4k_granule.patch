@@ -454,10 +454,10 @@ index 9c758b0..a497102 100644
  	/**
  	 * There should be one PTD per page table (times 2 since we want twice the
 diff --git a/osfmk/arm/pmap/pmap_iommu.c b/osfmk/arm/pmap/pmap_iommu.c
-index 273d69b..1f6fd68 100644
+index 273d69b..757ef94 100644
 --- a/osfmk/arm/pmap/pmap_iommu.c
 +++ b/osfmk/arm/pmap/pmap_iommu.c
-@@ -31,3 +31,39 @@
+@@ -31,3 +31,66 @@
   * Placeholder for pmap IOMMU functionality. Eventually all code relating to the
   * IOMMU extensions will be placed into this file.
   */
@@ -496,6 +496,33 @@ index 273d69b..1f6fd68 100644
 +{
 +	return KERN_NOT_SUPPORTED;
 +}
++#endif /* VMAPPLE && !XNU_MONITOR && !CONFIG_SPTM */
++
++#if defined(VMAPPLE) && !XNU_MONITOR && !CONFIG_SPTM
++/*
++ * Further KPIs that config/*.exports lists but only Apple's closed pmap implements
++ * (IOMMU scratch/page/mapping management, aligned buffers, iofilter, pmap_cs config).
++ * Nothing in this kernel references them and no 25F84 VMAPPLE kext imports them;
++ * they exist so the export check passes, and fail loudly if anything ever calls one.
++ */
++#define VMAPPLE_CLOSED_PMAP_KPI(name) \
++	void name(void); \
++	void name(void) { panic("%s: closed-pmap KPI not available on VMAPPLE", __func__); }
++
++VMAPPLE_CLOSED_PMAP_KPI(pmap_acquire_iommu_scratch_area)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_alloc_iommu_page)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_create_aligned_buffer)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_cs_configuration)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_destroy_aligned_buffer)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_free_iommu_page)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_has_iofilter_protected_write)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_iommu_alloc_contiguous_pages)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_iommu_iovmalloc)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_iommu_iovmfree)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_ref_iommu_table)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_register_iommu_mapping)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_release_iommu_scratch_area)
++VMAPPLE_CLOSED_PMAP_KPI(pmap_unregister_iommu_mapping)
 +#endif /* VMAPPLE && !XNU_MONITOR && !CONFIG_SPTM */
 diff --git a/osfmk/arm/pmap/pmap_misc.c b/osfmk/arm/pmap/pmap_misc.c
 index dacf3b5..7ae927b 100644
