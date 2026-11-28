@@ -66,10 +66,10 @@ jobs:
           set -o pipefail
           if ! bash build.sh > build-${{ matrix.variant }}.log 2>&1; then
             # -j8 output interleaves; rebuild what is left serially for readable diagnostics.
-            sed -i '' 's/make install -j8 /make install -j1 /' build.sh
+            sed -i '' 's/make install -j8 /make install -j1 CWARNFLAGS_STD=-w CXXWARNFLAGS_STD=-w /' build.sh
             bash build.sh > build-${{ matrix.variant }}-serial.log 2>&1 || true
             mkdir -p out
-            perl -pe 's/\e\[[0-9;]*m//g' build-${{ matrix.variant }}-serial.log | grep -a -B3 -A8 -E "error:|Undefined symbols|duplicate symbol" | head -1500 > out/serial-errors.txt || true
+            perl -pe 's/\e\[[0-9;]*m//g' build-${{ matrix.variant }}-serial.log | grep -a -v 'patch' | grep -a -B3 -A8 -E "error:|Undefined symbols|duplicate symbol" | head -3000 > out/serial-errors.txt || true
             head -300 out/serial-errors.txt
             gzip -c build-${{ matrix.variant }}-serial.log > out/build-serial.log.gz || true
             exit 1
