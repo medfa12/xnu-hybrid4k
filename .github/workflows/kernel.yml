@@ -106,10 +106,21 @@ jobs:
 
       - name: Collect
         if: always()
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
+          test -n "$ARTIFACT_KEY" || { echo "ARTIFACT_KEY secret missing; refusing to collect binaries"; exit 1; }
           mkdir -p out
           gzip -c build-${{ matrix.variant }}.log > out/build-${{ matrix.variant }}.log.gz || true
-          cp fakeroot/System/Library/Kernels/kernel.* out/ 2>/dev/null || true
+          # The kernel links closed Apple objects from the KDK board library: never upload it in the clear.
+          mkdir -p sealed
+          cp fakeroot/System/Library/Kernels/kernel.* sealed/ 2>/dev/null || true
+          mv out/board-lib-*.txt sealed/ 2>/dev/null || true
+          if [ -n "$(ls sealed)" ]; then
+            (cd sealed && shasum -a 256 * > SHA256SUMS.plain)
+            tar -C sealed -czf - . | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -out out/kernel-${{ matrix.variant }}.tgz.enc
+            rm -rf sealed
+          fi
           grep -n -E "error:|Error [0-9]+|static_assert|#error" build-${{ matrix.variant }}.log | head -400 > out/errors-${{ matrix.variant }}.txt || true
           (cd out && shasum -a 256 * > SHA256SUMS) || true
           ls -l out

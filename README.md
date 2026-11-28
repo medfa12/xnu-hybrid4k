@@ -1,3 +1,11 @@
+> **This fork:** CI that builds Apple's open-source xnu (xnu-12377.121.6, `MACHINE_CONFIG=VMAPPLE`) with a
+> hybrid page-table patch series: a **4 KiB hardware translation granule with 16 KiB VM pages**, so macOS
+> guests can run on ARM64 hosts without a 16 KiB stage-1 granule (e.g. Snapdragon X2 under WHPX).
+> Patches: [`hybrid-patches/`](hybrid-patches), design notes: [`HYBRID.md`](HYBRID.md).
+> Built kernels link closed objects from Apple's Kernel Debug Kit, so CI artifacts are uploaded **encrypted**;
+> only build logs are plain. No Apple binaries are stored in this repository.
+> Based on [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build) (MIT).
+
 # darwin-xnu-build
 
 [![XNU CodeQL](https://github.com/blacktop/darwin-xnu-build/actions/workflows/c-cpp.yml/badge.svg)](https://github.com/blacktop/darwin-xnu-build/actions/workflows/c-cpp.yml) ![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/blacktop/darwin-xnu-build/total)
