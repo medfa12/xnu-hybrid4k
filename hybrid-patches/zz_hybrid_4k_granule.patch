@@ -454,10 +454,10 @@ index 9c758b0..a497102 100644
  	/**
  	 * There should be one PTD per page table (times 2 since we want twice the
 diff --git a/osfmk/arm/pmap/pmap_iommu.c b/osfmk/arm/pmap/pmap_iommu.c
-index 273d69b..757ef94 100644
+index 273d69b..e730492 100644
 --- a/osfmk/arm/pmap/pmap_iommu.c
 +++ b/osfmk/arm/pmap/pmap_iommu.c
-@@ -31,3 +31,66 @@
+@@ -31,3 +31,77 @@
   * Placeholder for pmap IOMMU functionality. Eventually all code relating to the
   * IOMMU extensions will be placed into this file.
   */
@@ -512,10 +512,8 @@ index 273d69b..757ef94 100644
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_acquire_iommu_scratch_area)
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_alloc_iommu_page)
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_create_aligned_buffer)
-+VMAPPLE_CLOSED_PMAP_KPI(pmap_cs_configuration)
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_destroy_aligned_buffer)
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_free_iommu_page)
-+VMAPPLE_CLOSED_PMAP_KPI(pmap_has_iofilter_protected_write)
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_iommu_alloc_contiguous_pages)
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_iommu_iovmalloc)
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_iommu_iovmfree)
@@ -523,6 +521,19 @@ index 273d69b..757ef94 100644
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_register_iommu_mapping)
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_release_iommu_scratch_area)
 +VMAPPLE_CLOSED_PMAP_KPI(pmap_unregister_iommu_mapping)
++
++/* Declared in osfmk/vm/pmap.h: VMAPPLE has no pmap_cs features and no iofilter. */
++int
++pmap_cs_configuration(void)
++{
++	return 0;
++}
++
++bool
++pmap_has_iofilter_protected_write(void)
++{
++	return false;
++}
 +#endif /* VMAPPLE && !XNU_MONITOR && !CONFIG_SPTM */
 diff --git a/osfmk/arm/pmap/pmap_misc.c b/osfmk/arm/pmap/pmap_misc.c
 index dacf3b5..7ae927b 100644
