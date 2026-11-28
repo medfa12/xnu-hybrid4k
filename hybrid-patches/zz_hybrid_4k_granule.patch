@@ -1076,6 +1076,19 @@ index 07143d5..123cd81 100644
  	}
  
  
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 864fb20..cd6dc8c 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -1656,7 +1656,7 @@ Lwfi_inst:
+ 	dsb		sy
+ 	isb		sy
+ 	wfi
+-#if NO_CPU_OVRD
++#if NO_CPU_OVRD && !defined(VMAPPLE)
+ 	// Clear any spurious IPIs received during CPU shutdown
+ 	mov     x9, #0x1
+ 	msr     S3_5_C15_C1_1, x9
 diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
 index f4d148b..27f739a 100644
 --- a/osfmk/arm64/proc_reg.h
@@ -1164,10 +1177,24 @@ index f4d148b..27f739a 100644
  /*
   * 4KB granule size:
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
-index 6aa6fe4..767e9d0 100644
+index 6aa6fe4..24976de 100644
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -280,6 +280,7 @@ LEXT(LowExceptionVectorBase)
+@@ -33,7 +33,13 @@
+ #include <pexpert/arm64/board_config.h>
+ #include <mach_assert.h>
+ #include <machine/asm.h>
++#if defined(VMAPPLE)
++/* Per-SoC tunables are generated for Apple silicon only; a virtual CPU has none. */
++.macro APPLY_TUNABLES
++.endmacro
++#else
+ #include <arm64/tunables/tunables.s>
++#endif
+ #include <arm64/exception_asm.h>
+ 
+ #if __ARM_KERNEL_PROTECT__
+@@ -280,6 +286,7 @@ LEXT(LowExceptionVectorBase)
  	.align 12, 0
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
@@ -1175,7 +1202,7 @@ index 6aa6fe4..767e9d0 100644
  /*
   * Provide a global symbol so that we can narrow the V=P mapping to cover
   * this page during arm_vm_init.
-@@ -287,6 +288,7 @@ LEXT(LowExceptionVectorBase)
+@@ -287,6 +294,7 @@ LEXT(LowExceptionVectorBase)
  .align ARM_PGSHIFT
  .globl EXT(bootstrap_instructions)
  LEXT(bootstrap_instructions)
@@ -1183,7 +1210,7 @@ index 6aa6fe4..767e9d0 100644
  
  #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
  	.align 2
-@@ -357,6 +359,68 @@ start_cpu:
+@@ -357,6 +365,68 @@ start_cpu:
  
  	b		common_start
  
@@ -1252,7 +1279,7 @@ index 6aa6fe4..767e9d0 100644
  /*
   * create_l1_table_entry
   *
-@@ -457,6 +521,7 @@ start_cpu:
+@@ -457,6 +527,7 @@ start_cpu:
  	b	3b
  2:
  .endmacro
@@ -1260,7 +1287,7 @@ index 6aa6fe4..767e9d0 100644
  
  /*
   * _start_first_cpu
-@@ -522,21 +587,15 @@ LEXT(start_first_cpu)
+@@ -522,21 +593,15 @@ LEXT(start_first_cpu)
  	add		lr, lr, x22							// Convert to KVA
  	sub		lr, lr, x23
  
@@ -1291,7 +1318,7 @@ index 6aa6fe4..767e9d0 100644
  
  Linvalidate_bootstrap:							// do {
  	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
-@@ -572,6 +631,33 @@ Linvalidate_bootstrap:							// do {
+@@ -572,6 +637,33 @@ Linvalidate_bootstrap:							// do {
  	add		x0, x0, x1							// base is kernel link address + slide
  
  Lkernelcache_base_found:
@@ -1325,7 +1352,7 @@ index 6aa6fe4..767e9d0 100644
  	/*
  	 * Adjust physical and virtual base addresses to account for physical
  	 * memory preceeding xnu Mach-O header
-@@ -620,6 +706,8 @@ Lkernelcache_base_found:
+@@ -620,6 +712,8 @@ Lkernelcache_base_found:
  	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
  	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
  
@@ -1334,7 +1361,7 @@ index 6aa6fe4..767e9d0 100644
  	/* Ensure TTEs are visible */
  	dsb		ish
  
-@@ -642,6 +730,12 @@ Lkernelcache_base_found:
+@@ -642,6 +736,12 @@ Lkernelcache_base_found:
   *	SP_EL1 - KVA of CPU's exception stack
   *	TPIDRRO_EL0 - CPU number
   */
@@ -1347,7 +1374,7 @@ index 6aa6fe4..767e9d0 100644
  common_start:
  
  #if HAS_NEX_PG
-@@ -825,6 +919,10 @@ Ltrampoline:
+@@ -825,6 +925,10 @@ Ltrampoline:
  
  	// Branch to the trampoline
  	br		x0
@@ -1475,10 +1502,10 @@ index 34de1af..f6188bb 100644
  	kernel_map = vm_map_create_options(pmap_kernel(),
  	    VM_MIN_KERNEL_AND_KEXT_ADDRESS,
 diff --git a/pexpert/pexpert/arm64/VMAPPLE.h b/pexpert/pexpert/arm64/VMAPPLE.h
-index 08b3578..79b6e2d 100644
+index 08b3578..e4a167a 100644
 --- a/pexpert/pexpert/arm64/VMAPPLE.h
 +++ b/pexpert/pexpert/arm64/VMAPPLE.h
-@@ -45,11 +45,19 @@
+@@ -45,11 +45,21 @@
  #define HAS_ARM_FEAT_PAN3         1
  
  #define __ARM_PAN_AVAILABLE__     1
@@ -1493,6 +1520,8 @@ index 08b3578..79b6e2d 100644
 +/* The toolchain may predefine the 16 KiB hardware granule; the hybrid
 + * selects 4 KiB TG/descriptor geometry everywhere (TCR, ARM_PGSHIFT). */
 +#undef  __ARM_16K_PG__
++/* Virtual CPU: no Apple implementation-defined CPU_OVRD/IPI registers. */
++#define NO_CPU_OVRD               1
  #define __ARM_RANGE_TLBI__        1
  
  #define ARM_PARAMETERIZED_PMAP    1
