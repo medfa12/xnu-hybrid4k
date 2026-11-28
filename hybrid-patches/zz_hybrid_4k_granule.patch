@@ -1177,7 +1177,7 @@ index f4d148b..27f739a 100644
  /*
   * 4KB granule size:
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
-index 6aa6fe4..24976de 100644
+index 6aa6fe4..fd0342b 100644
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
 @@ -33,7 +33,13 @@
@@ -1186,7 +1186,7 @@ index 6aa6fe4..24976de 100644
  #include <machine/asm.h>
 +#if defined(VMAPPLE)
 +/* Per-SoC tunables are generated for Apple silicon only; a virtual CPU has none. */
-+.macro APPLY_TUNABLES
++.macro APPLY_TUNABLES r0, r1, r2
 +.endmacro
 +#else
  #include <arm64/tunables/tunables.s>
