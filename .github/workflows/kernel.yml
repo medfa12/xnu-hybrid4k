@@ -61,6 +61,12 @@ jobs:
           set -o pipefail
           bash build.sh > build-${{ matrix.variant }}.log 2>&1 || (tail -200 build-${{ matrix.variant }}.log; exit 1)
 
+      - name: Hybrid patch applied
+        if: always() && matrix.variant == 'hybrid'
+        run: |
+          grep -q '__ARM_HYBRID_4K_PG__' xnu/pexpert/pexpert/arm64/VMAPPLE.h || { echo "hybrid patch was NOT applied"; exit 1; }
+          zcat -f build-hybrid.log | grep -E "zz_hybrid_4k_granule" | head -5 || true
+
       - name: Collect
         if: always()
         run: |

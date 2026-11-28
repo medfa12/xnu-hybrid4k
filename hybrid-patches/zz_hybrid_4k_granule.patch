@@ -1,0 +1,1374 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 6690846..450b909 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -425,6 +425,10 @@ arm_init(
+ 		/*
+ 		 * Select the advertised kernel page size.
+ 		 */
++#if __ARM_HYBRID_4K_PG__
++		/* Kexts read this exported variable even when PAGE_SHIFT is constant. */
++		PAGE_SHIFT_CONST = PAGE_SHIFT;
++#else
+ 		if (args->memSize > 1ULL * 1024 * 1024 * 1024) {
+ 			/*
+ 			 * arm64 device with > 1GB of RAM:
+@@ -439,6 +443,7 @@ arm_init(
+ 			 */
+ 			PAGE_SHIFT_CONST = ARM_PGSHIFT;
+ 		}
++#endif
+ 
+ 		/* 32-bit apps always see 16KB page size */
+ 		page_shift_user32 = PAGE_MAX_SHIFT;
+diff --git a/osfmk/arm/cpu_data_internal.h b/osfmk/arm/cpu_data_internal.h
+index 3a86c75..9f71f08 100644
+--- a/osfmk/arm/cpu_data_internal.h
++++ b/osfmk/arm/cpu_data_internal.h
+@@ -65,7 +65,12 @@ static_assert(sizeof(cpumap_t) * CHAR_BIT >= MAX_CPUS, "cpumap_t bitvector is to
+ 
+ #define CPUWINDOWS_BASE_MASK            0xFFFFFFFFFFD00000UL
+ #define CPUWINDOWS_BASE                 (VM_MAX_KERNEL_ADDRESS & CPUWINDOWS_BASE_MASK)
++/* Hybrid copy windows use the VM-page stride of pmap_cpu_windows_copy_addr(). */
++#if __ARM_HYBRID_4K_PG__
++#define CPUWINDOWS_TOP                  (CPUWINDOWS_BASE + (MAX_CPUS * CPUWINDOWS_MAX * PAGE_SIZE))
++#else
+ #define CPUWINDOWS_TOP                  (CPUWINDOWS_BASE + (MAX_CPUS * CPUWINDOWS_MAX * ARM_PGBYTES))
++#endif
+ 
+ #ifndef __BUILDING_XNU_LIBRARY__  /* in user-mode kernel addresses are low */
+ static_assert((CPUWINDOWS_BASE >= VM_MIN_KERNEL_ADDRESS) && ((CPUWINDOWS_TOP - 1) <= VM_MAX_KERNEL_ADDRESS),
+diff --git a/osfmk/arm/data.s b/osfmk/arm/data.s
+index ef165e3..75f6e31 100644
+--- a/osfmk/arm/data.s
++++ b/osfmk/arm/data.s
+@@ -107,7 +107,9 @@ LEXT(vfptrash_data)
+ #endif /* CONFIG_SPTM */
+ /* reserve space for read only page tables */
+ LEXT(ropagetable_begin)
+-#if XNU_TARGET_OS_OSX
++#if __ARM_HYBRID_4K_PG__
++        .space ROPAGETABLE_SIZE_NUM,0
++#elif XNU_TARGET_OS_OSX
+ 		// A big auxKC might need more page tables, especially because
+ 	    // it's not block mapped.
+ 	    // Note that we don't distuinguish between KASAN or not: With
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 19e7e67..495427c 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -113,10 +113,14 @@
+ #include <IOKit/IOHibernatePrivate.h>
+ #endif /* HIBERNATION */
+ 
+-#define PMAP_L1_MAX_ENTRY (ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
+-#define PMAP_ROOT_ALLOC_SIZE ((PMAP_L1_MAX_ENTRY + 1) * sizeof(tt_entry_t))
+-
+-#ifndef __ARM64_PMAP_SUBPAGE_L1__
++#define PMAP_ROOT_MAX_ENTRY (ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_ROOT_SHIFT)
++#define PMAP_ROOT_ALLOC_SIZE ((PMAP_ROOT_MAX_ENTRY + 1) * sizeof(tt_entry_t))
++
++#if __ARM_HYBRID_4K_PG__
++/* VA[46:39] selects one of 256 descriptors in each TTBR root. */
++_Static_assert(PMAP_ROOT_ALLOC_SIZE == ARM_PGBYTES / 2, "Unexpected L0 size");
++_Static_assert(PAGE_RATIO == 4 && PT_INDEX_MAX == PAGE_RATIO, "Unexpected VM page geometry");
++#elif !defined(__ARM64_PMAP_SUBPAGE_L1__)
+ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
+ #endif
+ 
+@@ -270,15 +274,12 @@ const struct page_table_level_info pmap_table_level_info_4k_stage2[] =
+ const struct page_table_attr pmap_pt_attr_4k = {
+ 	.pta_level_info = pmap_table_level_info_4k,
+ 	.pta_root_level = (T0SZ_BOOT - 16) / 9,
+-#if __ARM_MIXED_PAGE_SIZE__
+-	.pta_commpage_level = PMAP_TT_L2_LEVEL,
+-#else /* __ARM_MIXED_PAGE_SIZE__ */
+-#if __ARM_16K_PG__
++/* macOS reserves a nested commpage region inside its 47-bit user VA. */
++#if __ARM_MIXED_PAGE_SIZE__ || __ARM_16K_PG__ || __ARM_HYBRID_4K_PG__
+ 	.pta_commpage_level = PMAP_TT_L2_LEVEL,
+-#else /* __ARM_16K_PG__ */
++#else
+ 	.pta_commpage_level = PMAP_TT_L1_LEVEL,
+-#endif /* __ARM_16K_PG__ */
+-#endif /* __ARM_MIXED_PAGE_SIZE__ */
++#endif
+ 	.pta_max_level  = PMAP_TT_L3_LEVEL,
+ 	.pta_ops = &native_pt_ops,
+ 	.ap_ro = ARM_PTE_AP(AP_RORO),
+@@ -582,10 +583,12 @@ SECURITY_READ_ONLY_LATE(static vm_address_t) commpage_ro_data_kva = 0;
+ static inline void
+ pte_set_wired(pmap_t pmap, pt_entry_t *ptep, boolean_t wired)
+ {
+-	if (wired) {
+-		*ptep |= ARM_PTE_WIRED;
+-	} else {
+-		*ptep &= ~ARM_PTE_WIRED;
++	for (unsigned int i = 0; i < PAGE_RATIO; i++) {
++		if (wired) {
++			ptep[i] |= ARM_PTE_WIRED;
++		} else {
++			ptep[i] &= ~ARM_PTE_WIRED;
++		}
+ 	}
+ 	/*
+ 	 * Do not track wired page count for kernel pagetable pages.  Kernel mappings are
+@@ -1346,7 +1349,7 @@ PMAP_SUPPORT_PROTOTYPES(
+  * to check both addresses anyway for backward compatibility. So for now
+  * we leave H6 and H7 where they were.
+  */
+-#if (ARM_PGSHIFT == 14)
++#if (ARM_PGSHIFT == 14) || __ARM_HYBRID_4K_PG__
+ #define LOWGLOBAL_ALIAS         (LOW_GLOBAL_BASE_ADDRESS + 0x4000)
+ #else
+ #define LOWGLOBAL_ALIAS         (LOW_GLOBAL_BASE_ADDRESS + 0x2000)
+@@ -4166,9 +4169,10 @@ pmap_remove_range_options(
+ 	pmap_assert_locked(pmap, PMAP_LOCK_EXCLUSIVE);
+ 
+ 	const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+-	uint64_t pmap_page_size = PAGE_RATIO * pt_attr_page_size(pt_attr);
++	const uint64_t table_size = pt_attr_page_size(pt_attr);
++	const uint64_t pmap_page_size = PAGE_RATIO * table_size;
+ 
+-	if (__improbable((uintptr_t)epte > (((uintptr_t)bpte + pmap_page_size) & ~(pmap_page_size - 1)))) {
++	if (__improbable((uintptr_t)epte > (((uintptr_t)bpte + table_size) & ~(table_size - 1)))) {
+ 		panic("%s: PTE range [%p, %p) in pmap %p crosses page table boundary", __func__, bpte, epte, pmap);
+ 	}
+ 
+@@ -4426,7 +4430,7 @@ pmap_remove_options_internal(
+ 
+ 	__unused const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+ 
+-	if (__improbable((end < start) || ((start | end) & pt_attr_leaf_offmask(pt_attr)))) {
++	if (__improbable((end < start) || ((start | end) & (PAGE_RATIO * pt_attr_page_size(pt_attr) - 1)))) {
+ 		panic("%s: pmap %p invalid address range %p, %p", __func__, pmap, (void*)start, (void*)end);
+ 	}
+ 
+@@ -5710,7 +5714,7 @@ pmap_protect_options(
+ 
+ 	__unused const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+ 
+-	if ((b | e) & pt_attr_leaf_offmask(pt_attr)) {
++	if ((b | e) & (PAGE_RATIO * pt_attr_page_size(pt_attr) - 1)) {
+ 		panic("pmap_protect_options() pmap %p start 0x%llx end 0x%llx",
+ 		    pmap, (uint64_t)b, (uint64_t)e);
+ 	}
+@@ -6217,7 +6221,8 @@ pmap_enter_options_internal(
+ 
+ 	__unused const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+ 
+-	if (__improbable(v & pt_attr_leaf_offmask(pt_attr))) {
++	const uint64_t mapping_mask = PAGE_RATIO * pt_attr_page_size(pt_attr) - 1;
++	if (__improbable(v & mapping_mask)) {
+ 		panic("%s: pmap %p v 0x%llx not page-aligned",
+ 		    __func__, pmap, (unsigned long long)v);
+ 	}
+@@ -6232,7 +6237,7 @@ pmap_enter_options_internal(
+ 		    pmap, (uint64_t)v, (uint64_t)CPUWINDOWS_BASE, (uint64_t)CPUWINDOWS_TOP);
+ 	}
+ 
+-	if ((pa) & pt_attr_leaf_offmask(pt_attr)) {
++	if (pa & mapping_mask) {
+ 		panic("pmap_enter_options() pmap %p pa 0x%llx",
+ 		    pmap, (uint64_t)pa);
+ 	}
+@@ -7400,7 +7405,7 @@ phys_attribute_clear_twig_internal(
+ 	const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
+ 	assert(end >= start);
+ 	assert((end - start) <= pt_attr_twig_size(pt_attr));
+-	const uint64_t pmap_page_size = pt_attr_page_size(pt_attr);
++	const uint64_t pmap_page_size = PAGE_RATIO * pt_attr_page_size(pt_attr);
+ 	vm_map_address_t va = start;
+ 	pt_entry_t     *pte_p, *start_pte_p, *end_pte_p, *curr_pte_p;
+ 	tt_entry_t     *tte_p;
+@@ -7417,7 +7422,7 @@ phys_attribute_clear_twig_internal(
+ 		start_pte_p = &pte_p[pte_index(pt_attr, start)];
+ 		end_pte_p = start_pte_p + ((end - start) >> pt_attr_leaf_shift(pt_attr));
+ 		assert(end_pte_p >= start_pte_p);
+-		for (curr_pte_p = start_pte_p; curr_pte_p < end_pte_p; curr_pte_p++, va += pmap_page_size) {
++		for (curr_pte_p = start_pte_p; curr_pte_p < end_pte_p; curr_pte_p += PAGE_RATIO, va += pmap_page_size) {
+ 			if (__improbable(npages++ && pmap_pending_preemption())) {
+ 				return va;
+ 			}
+@@ -8817,14 +8822,18 @@ pmap_map_globals(
+ 	assert(ptep != PT_ENTRY_NULL);
+ 	assert(*ptep == ARM_PTE_EMPTY);
+ 
+-	pte = pa_to_pte(ml_static_vtop((vm_offset_t)&lowGlo)) | AP_RONA | ARM_PTE_NX | ARM_PTE_PNX | ARM_PTE_AF | ARM_PTE_TYPE_VALID;
++	pte = pa_to_pte(ml_static_vtop((vm_offset_t)&lowGlo)) | ARM_PTE_AP(AP_RONA) | ARM_PTE_NX | ARM_PTE_PNX | ARM_PTE_AF | ARM_PTE_TYPE_VALID;
+ #if __ARM_KERNEL_PROTECT__
+ 	pte |= ARM_PTE_NG;
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 	pte |= ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
+ 	pte |= ARM_PTE_SH(SH_OUTER_MEMORY);
++#if __ARM_HYBRID_4K_PG__
++	write_pte_fast(ptep, pte);
++#else
+ 	*ptep = pte;
+-	FLUSH_PTE();
++#endif
++	FLUSH_PTE_STRONG();
+ 	PMAP_UPDATE_TLBS(kernel_pmap, LOWGLOBAL_ALIAS, LOWGLOBAL_ALIAS + PAGE_SIZE, false, true);
+ 
+ #if KASAN
+@@ -11490,7 +11499,8 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ 	vm_map_address_t commpage_text_va = 0;
+ 
+ 	do {
+-		int text_leaf_index = random() % num_ptes;
++		/* The grouped PTE writer requires a complete, aligned VM page. */
++		unsigned int text_leaf_index = (random() % (num_ptes / PAGE_RATIO)) * PAGE_RATIO;
+ 
+ 		// Generate a VA for the commpage text within the same nesting block as
+ 		// the data comm page, with a new leaf index we've just generated.
+@@ -11570,12 +11580,22 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+  * with user controlled TTEs for regions that aren't explicitly reserved by the
+  * VM (e.g., _COMM_PAGE64_NESTING_START/_COMM_PAGE64_BASE_ADDRESS).
+  */
+-#if (ARM_PGSHIFT == 14)
++#if (ARM_PGSHIFT == 14) || __ARM_HYBRID_4K_PG__
+ /**
+  * Ensure that 64-bit devices with 32-bit userspace VAs (arm64_32) can nest the
+  * commpage completely above the maximum 32-bit userspace VA.
+  */
+ static_assert((_COMM_PAGE32_BASE_ADDRESS & ~ARM_TT_L2_OFFMASK) >= VM_MAX_ADDRESS);
++#if __ARM_HYBRID_4K_PG__
++/* vm_reserved_regions[] reserves the complete nested L2 in 64-bit tasks. */
++#define COMM_PAGE_NESTED_BASE (_COMM_PAGE64_BASE_ADDRESS & ~ARM_TT_L2_OFFMASK)
++static_assert(COMM_PAGE_NESTED_BASE >= _COMM_PAGE64_NESTING_START);
++static_assert(COMM_PAGE_NESTED_BASE + ARM_TT_L2_SIZE <= _COMM_PAGE64_NESTING_START + _COMM_PAGE64_NESTING_SIZE);
++static_assert((_COMM_PAGE64_RO_ADDRESS & ~ARM_TT_L2_OFFMASK) == COMM_PAGE_NESTED_BASE);
++static_assert(((_COMM_PAGE64_BASE_ADDRESS | _COMM_PAGE64_RO_ADDRESS |
++    _COMM_PAGE32_BASE_ADDRESS | _COMM_PAGE32_RO_ADDRESS) & PAGE_MASK) == 0);
++#undef COMM_PAGE_NESTED_BASE
++#endif
+ 
+ /**
+  * Normally there'd be an assert to check that 64-bit devices with 64-bit
+@@ -11751,7 +11771,12 @@ pmap_unmap_commpage(
+ 	*ttep = ARM_TTE_EMPTY;
+ 	FLUSH_PTE_STRONG();
+ 
++#if __ARM_HYBRID_4K_PG__
++	/* Unlinking the L2 removes data, RO data and the randomized PFZ group. */
++	flush_mmu_tlb_region_asid_async(commpage_vaddr & ~ARM_TT_L2_OFFMASK, ARM_TT_L2_SIZE, pmap, false, false);
++#else
+ 	flush_mmu_tlb_region_asid_async(commpage_vaddr, PAGE_SIZE, pmap, false, false);
++#endif
+ 	sync_tlb_flush();
+ }
+ 
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index f9e841f..128c973 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -109,7 +109,17 @@
+ 
+ #if defined(__arm64__)
+ 
+-#if defined(ARM_LARGE_MEMORY)
++#if __ARM_HYBRID_4K_PG__
++/*
++ * Budget each bootstrap tree for a possibly unaligned 1 TiB RAM interval:
++ * one L0, up to three L1s, 1025 L2s and two partial L2 blocks needing L3s.
++ * The RO pool first holds the invalid root, kernel root, warm L3 and
++ * aperture L1/L2 tables. Allow for align-up to the next L2 block and
++ * a whole block of KC tables (512 tables, including KC leaves).
++ */
++#define BOOTSTRAP_TABLE_SIZE (2 * (1 + 3 + 1025 + 2) * ARM_PGBYTES)
++#define ROPAGETABLE_SIZE ((1025 + 3 + 3) * ARM_PGBYTES + 2 * ARM_TT_L2_SIZE)
++#elif defined(ARM_LARGE_MEMORY)
+ /*
+  * 2 L1 tables (Linear KVA and V=P), plus 2*16 L2 tables map up to (16*64GB) 1TB of DRAM
+  * Upper limit on how many pages can be consumed by bootstrap page tables
+@@ -243,14 +253,14 @@ typedef struct pmap_cpu_data pmap_cpu_data_t;
+  */
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ #if defined(ARM_LARGE_MEMORY)
+-#define KERNEL_PMAP_HEAP_RANGE_START (VM_MIN_KERNEL_AND_KEXT_ADDRESS+ARM_TT_L1_SIZE)
++#define KERNEL_PMAP_HEAP_RANGE_START (VM_MIN_KERNEL_AND_KEXT_ADDRESS + GiB(64))
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define KERNEL_PMAP_HEAP_RANGE_START VM_MIN_KERNEL_AND_KEXT_ADDRESS
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ #else /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+ #if defined(ARM_LARGE_MEMORY)
+ /* For large memory systems with no KTRR/CTRR such as virtual machines */
+-#define KERNEL_PMAP_HEAP_RANGE_START (VM_MIN_KERNEL_AND_KEXT_ADDRESS+ARM_TT_L1_SIZE)
++#define KERNEL_PMAP_HEAP_RANGE_START (VM_MIN_KERNEL_AND_KEXT_ADDRESS + GiB(64))
+ #else
+ #define KERNEL_PMAP_HEAP_RANGE_START LOW_GLOBAL_BASE_ADDRESS
+ #endif
+diff --git a/osfmk/arm/pmap/pmap_data.c b/osfmk/arm/pmap/pmap_data.c
+index 9c758b0..a497102 100644
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -192,13 +192,13 @@ unsigned int inuse_pmap_pages_count = 0;
+ #define PV_BATCH_SIZE (PAGE_SIZE / sizeof(pv_entry_t))
+ 
+ /* The batch allocation code assumes that a batch can fit within a single page. */
+-#if defined(__arm64__) && __ARM_16K_PG__
++#if defined(__arm64__) && (__ARM_16K_PG__ || __ARM_HYBRID_4K_PG__)
+ /**
+  * PAGE_SIZE is a variable on arm64 systems with 4K VM pages, so no static
+  * assert on those systems.
+  */
+ static_assert((PV_BATCH_SIZE * sizeof(pv_entry_t)) <= PAGE_SIZE);
+-#endif /* defined(__arm64__) && __ARM_16K_PG__ */
++#endif
+ 
+ /**
+  * The number of PVEs to attempt to keep in the kernel-dedicated free list. If
+@@ -620,7 +620,7 @@ pmap_data_bootstrap(void)
+ 	 * needed to cover all of kernel-managed physical memory.
+ 	 */
+ 	const uint32_t num_leaf_page_tables =
+-	    (uint32_t)(mem_size / ((PAGE_SIZE / sizeof(pt_entry_t)) * ARM_PGBYTES));
++	    (uint32_t)((mem_size + ARM_TT_TWIG_OFFMASK) >> ARM_TT_TWIG_SHIFT);
+ 
+ 	/**
+ 	 * There should be one PTD per page table (times 2 since we want twice the
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 756af52..db2040f 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -322,6 +322,7 @@ SECURITY_READ_ONLY_LATE(static vm_offset_t) auxkc_mh, auxkc_base, auxkc_right_ab
+ 
+ vm_offset_t alloc_ptpage(boolean_t map_static);
+ SECURITY_READ_ONLY_LATE(vm_offset_t) ropage_next;
++SECURITY_READ_ONLY_LATE(static vm_offset_t) ropage_limit;
+ extern int dtrace_keep_kernel_symbols(void);
+ 
+ /*
+@@ -467,10 +468,13 @@ alloc_ptpage(boolean_t map_static)
+ 
+ 	if (!ropage_next) {
+ 		ropage_next = (vm_offset_t)&ropagetable_begin;
++		ropage_limit = (vm_offset_t)&ropagetable_end;
+ 	}
+ 
+ 	if (map_static) {
+-		assert(ropage_next < (vm_offset_t)&ropagetable_end);
++		if (ropage_next >= ropage_limit) {
++			panic("static page table reserve exhausted");
++		}
+ 
+ 		vaddr = ropage_next;
+ 		ropage_next += ARM_PGBYTES;
+@@ -484,6 +488,34 @@ alloc_ptpage(boolean_t map_static)
+ 	}
+ }
+ 
++/* The boot trees and cpu_tte both use the shortened TTBR root index. */
++static tt_entry_t *
++arm_vm_l1_entry(tt_entry_t *root, vm_offset_t va)
++{
++#if __ARM_HYBRID_4K_PG__
++	tt_entry_t tte = root[L0_TABLE_T1_INDEX(va, TCR_EL1_BOOT)];
++	assert((tte & (ARM_TTE_TYPE_MASK | ARM_TTE_VALID)) == ARM_TTE_BOOT_TABLE);
++	root = (tt_entry_t *)phystokv(tte & ARM_TTE_TABLE_MASK);
++#endif
++	return root + L1_TABLE_T1_INDEX(va, TCR_EL1_BOOT);
++}
++
++#if __ARM_HYBRID_4K_PG__
++static void
++arm_vm_expand_l0(tt_entry_t *root, vm_offset_t va, bool static_map)
++{
++	tt_entry_t *entry = root + L0_TABLE_T1_INDEX(va, TCR_EL1_BOOT);
++	if (*entry == ARM_TTE_EMPTY) {
++		vm_offset_t table = alloc_ptpage(static_map);
++		bzero((void *)table, ARM_PGBYTES);
++		/* Executable KC and non-executable heap can share an L0 entry.
++		 * Apply their distinct permission restrictions at L1 and below. */
++		__builtin_arm_dmb(DMB_ISHST);
++		*entry = pa_to_tte(kvtophys(table)) | ARM_TTE_BOOT_TABLE;
++	}
++}
++#endif
++
+ #if DEBUG
+ 
+ void dump_kva_l2(vm_offset_t tt_base, tt_entry_t *tt, int indent, uint64_t *rosz_out, uint64_t *rwsz_out);
+@@ -557,19 +589,27 @@ dump_kva_space()
+ 
+ 	printf("Root page table: %s\n", root_static ? "Static" : "Dynamic");
+ 
+-	for (unsigned int i = 0; i < TTE_PGENTRIES; i++) {
++	const uint64_t last = ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT;
++	for (uint64_t i = 0; i <= last; i++) {
++		uintptr_t va = kva_base + (i << ARM_TT_L1_SHIFT);
++#if __ARM_HYBRID_4K_PG__
++		if (!(cpu_tte[L0_TABLE_T1_INDEX(va, TCR_EL1_BOOT)] & ARM_TTE_VALID)) {
++			i |= ARM_TT_L1_INDEX_MASK >> ARM_TT_L1_SHIFT;
++			continue;
++		}
++#endif
++		tt_entry_t entry = *arm_vm_l1_entry(cpu_tte, va);
+ 		pmap_paddr_t cur;
+ 		boolean_t cur_ro;
+ 		uintptr_t start, end;
+ 		uint64_t rosz = 0, rwsz = 0;
+ 
+-		if ((cpu_tte[i] & ARM_TTE_VALID) == 0) {
++		if ((entry & ARM_TTE_VALID) == 0) {
+ 			continue;
+ 		}
+ 
+-		cur = cpu_tte[i] & ARM_TTE_TABLE_MASK;
+-		start = (uint64_t)i << ARM_TT_L1_SHIFT;
+-		start = start + kva_base;
++		cur = entry & ARM_TTE_TABLE_MASK;
++		start = va;
+ 		end = start + (ARM_TT_L1_SIZE - 1);
+ 		cur_ro = cur >= robegin && cur < roend;
+ 
+@@ -623,7 +663,10 @@ arm_vm_map(tt_entry_t * root_ttp, vm_offset_t vaddr, pt_entry_t pte)
+ 	 * Walk the target page table to find the PTE for the given virtual
+ 	 * address.  Allocate any page table pages needed to do this.
+ 	 */
+-	l1_ttep = ttp + L1_TABLE_T1_INDEX(vaddr, TCR_EL1_BOOT);
++#if __ARM_HYBRID_4K_PG__
++	arm_vm_expand_l0(ttp, vaddr, true);
++#endif
++	l1_ttep = arm_vm_l1_entry(ttp, vaddr);
+ 	l1_tte = *l1_ttep;
+ 
+ 	if (l1_tte == ARM_TTE_EMPTY) {
+@@ -720,7 +763,7 @@ arm_vm_kernel_pte(vm_offset_t vaddr)
+ 	pt_entry_t * ptep = NULL;
+ 	pt_entry_t pte = 0;
+ 
+-	ttep = ttp + L1_TABLE_T1_INDEX(vaddr, TCR_EL1_BOOT);
++	ttep = arm_vm_l1_entry(ttp, vaddr);
+ 	tte = *ttep;
+ 
+ 	assert(tte & ARM_TTE_VALID);
+@@ -844,7 +887,7 @@ arm_replace_identity_map(void)
+ 	vm_offset_t addr;
+ 	pmap_paddr_t paddr;
+ 
+-	pmap_paddr_t l1_ptp_phys = 0;
++	tt_entry_t *root = (tt_entry_t *)bootstrap_pagetables;
+ 	tt_entry_t *l1_ptp_virt = NULL;
+ 	tt_entry_t *tte1 = NULL;
+ 	pmap_paddr_t l2_ptp_phys = 0;
+@@ -860,8 +903,15 @@ arm_replace_identity_map(void)
+ 	/*
+ 	 * Grab references to the V=P page tables, and allocate an L3 page.
+ 	 */
+-	l1_ptp_phys = kvtophys((vm_offset_t)&bootstrap_pagetables);
+-	l1_ptp_virt = (tt_entry_t *)phystokv(l1_ptp_phys);
++#if __ARM_HYBRID_4K_PG__
++	tt_entry_t *tte0 = root + L0_TABLE_T1_INDEX(paddr, TCR_EL1_BOOT);
++	tt_entry_t saved_tte0 = *tte0;
++	l1_ptp_virt = (tt_entry_t *)phystokv(saved_tte0 & ARM_TTE_TABLE_MASK);
++	bzero(root, ARM_PGBYTES);
++	*tte0 = saved_tte0;
++#else
++	l1_ptp_virt = root;
++#endif
+ 	tte1 = &l1_ptp_virt[L1_TABLE_T1_INDEX(paddr, TCR_EL1_BOOT)];
+ 
+ 	l2_ptp_virt = L2_TABLE_VA(tte1);
+@@ -869,6 +919,7 @@ arm_replace_identity_map(void)
+ 	tte2 = &l2_ptp_virt[L2_TABLE_INDEX(paddr)];
+ 
+ 	l3_ptp_virt = (pt_entry_t *)alloc_ptpage(TRUE);
++	bzero(l3_ptp_virt, ARM_PGBYTES);
+ 	l3_ptp_phys = kvtophys((vm_offset_t)l3_ptp_virt);
+ 	ptep = &l3_ptp_virt[L3_TABLE_INDEX(paddr)];
+ 
+@@ -899,7 +950,7 @@ tt_entry_t *
+ arm_kva_to_tte(vm_offset_t va)
+ {
+ 	tt_entry_t *tte1, *tte2;
+-	tte1 = cpu_tte + L1_TABLE_T1_INDEX(va, TCR_EL1_BOOT);
++	tte1 = arm_vm_l1_entry(cpu_tte, va);
+ 	tte2 = L2_TABLE_VA(tte1) + L2_TABLE_INDEX(va);
+ 
+ 	return tte2;
+@@ -1030,7 +1081,16 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 			assert(!kva_active);
+ 
+ 			ppte = (pt_entry_t*)alloc_ptpage(pa_offset == 0);
+-			bzero(ppte, ARM_PGBYTES);
++			if ((tmplate & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK)) {
++				/* A KC subsegment can refine part of an existing block.
++				 * Carry its PA and attributes into every unaffected leaf. */
++				pt_entry_t leaf = (tmplate & ~(ARM_TTE_TYPE_MASK | ARM_PTE_HINT_MASK)) | ARM_PTE_TYPE_VALID;
++				for (i = 0; i < TTE_PGENTRIES; i++, leaf += ARM_PGBYTES) {
++					ppte[i] = leaf;
++				}
++			} else {
++				bzero(ppte, ARM_PGBYTES);
++			}
+ 			ppte_phys = kvtophys((vm_offset_t)ppte);
+ 
+ 			*tte2 = pa_to_tte(ppte_phys) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
+@@ -1047,7 +1107,7 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 		 * a ragged non-PAGE_SIZE-aligned edge. */
+ 		vm_offset_t rounded_end = round_page(_end);
+ 		/* Apply the desired protections to the specified page range */
+-		for (i = 0; i <= (ARM_TT_L3_INDEX_MASK >> ARM_TT_L3_SHIFT); i++) {
++		for (i = 0; i < TTE_PGENTRIES; i++, va += ARM_PGBYTES, pa += ARM_PGBYTES) {
+ 			if ((start <= va) && (va < rounded_end)) {
+ 				ptmp = pa | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_TYPE_VALID;
+ 				ptmp = ptmp | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT);
+@@ -1061,6 +1121,20 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 					ptmp = ptmp | ARM_PTE_PNX;
+ 				}
+ 
++#if BTI_ENFORCED
++				/*
++				 * Set the 'guarded page' flag to enable ARM BTI enforcement.
++				 */
++				if (guarded) {
++					ptmp |= ARM_PTE_GP;
++				}
++#endif /* BTI_ENFORCED */
++				/* Filesets can include the already-protected kernel __TEXT in
++				 * __PRELINK_TEXT. Preserve an identical live hinted mapping. */
++				if (kva_active && (ppte[i] & ARM_PTE_HINT) && (ppte[i] & ~ARM_PTE_HINT_MASK) == ptmp) {
++					continue;
++				}
++
+ 				/*
+ 				 * If we can, apply the contiguous hint to this range.  The hint is
+ 				 * applicable if the current address falls within a hint-sized range that will
+@@ -1076,14 +1150,6 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 					assert(!kva_active || (ppte[i] == ARM_PTE_EMPTY));
+ 				}
+ 
+-#if BTI_ENFORCED
+-				/*
+-				 * Set the 'guarded page' flag to enable ARM BTI enforcement.
+-				 */
+-				if (guarded) {
+-					ptmp |= ARM_PTE_GP;
+-				}
+-#endif /* BTI_ENFORCED */
+ 				/*
+ 				 * Do not change the contiguous bit on an active mapping.  Even in a single-threaded
+ 				 * environment, it's possible for prefetch to produce a TLB conflict by trying to pull in
+@@ -1095,9 +1161,6 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 
+ 				update_or_defer_tte(&ppte[i], ptmp, pa, (vm_map_address_t)ppte, granule, deferred_ttep_pair, deferred_tte_pair);
+ 			}
+-
+-			va += ARM_PGBYTES;
+-			pa += ARM_PGBYTES;
+ 		}
+ 	}
+ }
+@@ -1129,7 +1192,8 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
+ 	arm_vm_page_granular_helper(start, align_start, start, pa_offset, pte_prot_APX, pte_prot_XN, granule, guarded, deferred_ttep_pair, deferred_tte_pair);
+ 
+ 	while ((_end - align_start) >= ARM_TT_L2_SIZE) {
+-		if (!(granule & ARM64_GRANULE_ALLOW_BLOCK)) {
++		if (!(granule & ARM64_GRANULE_ALLOW_BLOCK) ||
++		    (kva_active && (*arm_kva_to_tte(align_start) & ARM_TTE_TYPE_MASK) == ARM_TTE_TYPE_TABLE)) {
+ 			arm_vm_page_granular_helper(align_start, align_start + ARM_TT_L2_SIZE, align_start + 1, pa_offset,
+ 			    pte_prot_APX, pte_prot_XN, granule, guarded, deferred_ttep_pair, deferred_tte_pair);
+ 		} else {
+@@ -1766,11 +1830,11 @@ arm_vm_prot_finalize(boot_args * args __unused)
+  * to preallocate before machine_lockdown any L1 entries necessary during the entire kernel runtime.
+  *
+  * For a given VA range, if necessary, allocate new L2 translation tables and install the table entries in
+- * the appropriate L1 table indexes. called before the translation table is active
++ * the appropriate L1 table indexes. Initialize children before publishing them.
+  *
+  * parameters:
+  *
+- * tt: virtual address of L1 translation table to modify
++ * tt: virtual address of the kernel root (L0 or L1)
+  * start: beginning of VA range
+  * end: end of VA range
+  * static_map: whether to allocate the new translation table page from read only memory
+@@ -1784,14 +1848,21 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ 	tt_entry_t *l1_tte;
+ 	vm_offset_t ptpage_vaddr;
+ 
+-	l1_tte = tt + L1_TABLE_T1_INDEX(start, TCR_EL1_BOOT);
+-
++	if (start >= end) {
++		return;
++	}
++	start &= ~ARM_TT_L1_OFFMASK;
+ 	while (start < end) {
++#if __ARM_HYBRID_4K_PG__
++		arm_vm_expand_l0(tt, start, static_map);
++#endif
++		l1_tte = arm_vm_l1_entry(tt, start);
+ 		if (*l1_tte == ARM_TTE_EMPTY) {
+ 			/* Allocate a page and setup L1 Table TTE in L1 */
+ 			ptpage_vaddr = alloc_ptpage(static_map);
+-			*l1_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | table_attrs;
+ 			bzero((void *)ptpage_vaddr, ARM_PGBYTES);
++			__builtin_arm_dmb(DMB_ISHST);
++			*l1_tte = pa_to_tte(kvtophys(ptpage_vaddr)) | ARM_TTE_BOOT_TABLE | table_attrs;
+ 		}
+ 
+ 		if ((start + ARM_TT_L1_SIZE) < start) {
+@@ -1800,7 +1871,6 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ 		}
+ 
+ 		start += ARM_TT_L1_SIZE;
+-		l1_tte++;
+ 	}
+ }
+ 
+@@ -1814,8 +1884,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	tt_entry_t       *cpu_l1_tte;
+ 	vm_map_address_t va_l2, va_l2_end;
+ 	tt_entry_t       *cpu_l2_tte;
+-	pmap_paddr_t     boot_ttep;
+-	tt_entry_t       *boot_tte;
+ 	uint64_t         mem_segments;
+ 	vm_offset_t      ptpage_vaddr;
+ 	vm_map_address_t dynamic_memory_begin;
+@@ -1825,6 +1893,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	gVirtBase = args->virtBase;
+ 	gPhysBase = args->physBase;
++#if __ARM_HYBRID_4K_PG__
++	if ((gPhysBase | gVirtBase | args->topOfKernelData) & PAGE_MASK) {
++		panic("VMAPPLE boot memory is not VM-page aligned");
++	}
++#endif
+ #if KASAN
+ 	real_phys_size = args->memSize + (shadow_ptop - shadow_pbase);
+ #else
+@@ -1855,14 +1928,25 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #endif
+ 
+ #if defined(ARM_LARGE_MEMORY)
+-	unsigned long physmap_l1_entries = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE) >> ARM_TT_L1_SHIFT) + 1;
+-	physmap_base = VM_MIN_KERNEL_ADDRESS - (physmap_l1_entries << ARM_TT_L1_SHIFT);
++	/* Preserve the VMAPPLE aperture placement in 64 GiB bands. */
++#if __ARM_HYBRID_4K_PG__
++	const unsigned int aperture_shift = ARM_16K_TT_L1_SHIFT;
++#else
++	const unsigned int aperture_shift = ARM_TT_L1_SHIFT;
++#endif
++	unsigned long bands = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE) >> aperture_shift) + 1;
++	physmap_base = VM_MIN_KERNEL_ADDRESS - (bands << aperture_shift);
+ #else
+ 	physmap_base = phystokv(args->topOfKernelData);
+ #endif
+ 
+ 	// Slide the physical aperture to a random page-aligned location within the slide range
+ 	uint64_t physmap_slide = early_random() & ARM64_PHYSMAP_SLIDE_MASK & ~((uint64_t)PAGE_MASK);
++#if __ARM_HYBRID_4K_PG__
++	/* Keep the first segment congruent to its PA. Later segments only
++	 * need padding out of the physical interval skipped for the KC. */
++	physmap_slide = (physmap_slide & ~ARM_TT_TWIG_OFFMASK) | (gPhysBase & ARM_TT_TWIG_OFFMASK);
++#endif
+ 	assert(physmap_slide < ARM64_PHYSMAP_SLIDE_RANGE);
+ 
+ 	physmap_base += physmap_slide;
+@@ -1912,32 +1996,16 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		panic("Unsupported memory configuration %lx", mem_size);
+ 	}
+ 
+-	boot_tte = (tt_entry_t *)&bootstrap_pagetables;
+-	boot_ttep = kvtophys((vm_offset_t)boot_tte);
+-
+-#if DEVELOPMENT || DEBUG
+-	/* Sanity check - assert that BOOTSTRAP_TABLE_SIZE is sufficiently-large to
+-	 * hold our bootstrap mappings for any possible slide */
++#if (DEVELOPMENT || DEBUG) && !__ARM_HYBRID_4K_PG__
++	/* The hybrid assembly allocator checks the pool before each allocation. */
+ 	size_t bytes_mapped = dynamic_memory_begin - gVirtBase;
+ 	size_t l1_entries = 1 + ((bytes_mapped + ARM_TT_L1_SIZE - 1) / ARM_TT_L1_SIZE);
+-	/* 1 L1 each for V=P and KVA, plus 1 page for each L2 */
+ 	size_t pages_used = 2 * (l1_entries + 1);
+-	if (pages_used > BOOTSTRAP_TABLE_SIZE) {
++	if (pages_used > BOOTSTRAP_TABLE_SIZE / ARM_PGBYTES) {
+ 		panic("BOOTSTRAP_TABLE_SIZE too small for memory config");
+ 	}
+ #endif
+ 
+-	/*
+-	 *  TTBR0 L1, TTBR0 L2 - 1:1 bootstrap mapping.
+-	 *  TTBR1 L1, TTBR1 L2 - kernel mapping
+-	 */
+-
+-	/*
+-	 * TODO: free bootstrap table memory back to allocator.
+-	 * on large memory systems bootstrap tables could be quite large.
+-	 * after bootstrap complete, xnu can warm start with a single 16KB page mapping
+-	 * to trampoline to KVA. this requires only 3 pages to stay resident.
+-	 */
+ 	first_avail_phys = avail_start = args->topOfKernelData;
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+@@ -1950,7 +2018,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	bzero(invalid_tte, ARM_PGBYTES);
+ 
+ 	/*
+-	 * Initialize l1 page table page
++	 * Initialize the kernel root page table.
+ 	 */
+ 	cpu_tte = (tt_entry_t *)alloc_ptpage(TRUE);
+ 	cpu_ttep = kvtophys((vm_offset_t)cpu_tte);
+@@ -1964,21 +2032,23 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	real_avail_end = avail_end;
+ #endif
+ 
++#if defined(ARM_LARGE_MEMORY) && __ARM_HYBRID_4K_PG__
++	/* The aperture can require a static L2 table per GiB of RAM. */
++	init_ptpages(cpu_tte, physmap_base, ROUND_L1(physmap_end), TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ 	/*
+-	 * Initialize l1 and l2 page table pages :
+-	 *   map physical memory at the kernel base virtual address
+-	 *   cover the kernel dynamic address range section
+-	 *
+-	 *   the so called physical aperture should be statically mapped
++	 * Keep all tables used to change KC mappings in one complete __DATA_CONST
++	 * block. When sealing the KC, update_or_defer_tte() can then defer the
++	 * single block descriptor which revokes write access to those tables.
+ 	 */
++	ropage_next = ROUND_TWIG(ropage_next);
++	ropage_limit = ropage_next + ARM_TT_TWIG_SIZE;
++	if (ropage_limit > (vm_offset_t)&ropagetable_end) {
++		panic("no complete KC page table block in static reserve");
++	}
++#endif
+ 	init_ptpages(cpu_tte, gVirtBase, dynamic_memory_begin, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ 
+-#if defined(ARM_LARGE_MEMORY)
+-	/*
+-	 * Initialize l1 page table pages :
+-	 *   on large memory systems the physical aperture exists separately below
+-	 *   the rest of the kernel virtual address space
+-	 */
++#if defined(ARM_LARGE_MEMORY) && !__ARM_HYBRID_4K_PG__
+ 	init_ptpages(cpu_tte, physmap_base, ROUND_L1(physmap_end), TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ #endif
+ 
+@@ -2128,9 +2198,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 *   cover this address range:
+ 	 *     LOW_GLOBAL_BASE_ADDRESS + 2MB
+ 	 */
+-	va_l1 = va_l2 = LOW_GLOBAL_BASE_ADDRESS;
+-	cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(va_l1, TCR_EL1_BOOT);
+-	cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
++	init_ptpages(cpu_tte, LOW_GLOBAL_BASE_ADDRESS, LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE,
++	    TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	cpu_l2_tte = arm_kva_to_tte(LOW_GLOBAL_BASE_ADDRESS);
+ 	ptpage_vaddr = alloc_ptpage(TRUE);
+ 	*cpu_l2_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | ARM_TTE_TABLE_PXN | ARM_TTE_TABLE_XN;
+ 	bzero((void *)ptpage_vaddr, ARM_PGBYTES);
+@@ -2145,7 +2215,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 * dynamic mapped memory outside the VM allocator VA range required to bootstrap VM system
+ 	 * don't expect to exceed 64GB, no sense mapping any more space between here and the VM heap range
+ 	 */
+-	init_ptpages(cpu_tte, dynamic_memory_begin, ROUND_L1(dynamic_memory_begin), FALSE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	init_ptpages(cpu_tte, dynamic_memory_begin, MAX(ROUND_L1(dynamic_memory_begin), KERNEL_PMAP_HEAP_RANGE_START), FALSE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+ #else
+ 	/*
+ 	 * TODO: do these pages really need to come from RO memory?
+@@ -2246,7 +2316,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 		ctrr_test_page = dynamic_memory_begin;
+ 		dynamic_memory_begin += ARM_TT_L2_SIZE;
+-		cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(ctrr_test_page, TCR_EL1_BOOT);
++		cpu_l1_tte = arm_vm_l1_entry(cpu_tte, ctrr_test_page);
+ 		assert((*cpu_l1_tte) & ARM_TTE_VALID);
+ 		cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((ctrr_test_page & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+ 		assert((*cpu_l2_tte) == ARM_TTE_EMPTY);
+@@ -2281,10 +2351,13 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	va_l1_end = va_l1 + ((2 + (mem_segments * 10)) << 20);
+ 	va_l1_end += round_page(args->Video.v_height * args->Video.v_rowBytes);
+ 	va_l1_end = (va_l1_end + 0x00000000007FFFFFULL) & 0xFFFFFFFFFF800000ULL;
+-
+-	cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(va_l1, TCR_EL1_BOOT);
++#if __ARM_HYBRID_4K_PG__
++	/* A large framebuffer or guest can take this range across another L1. */
++	init_ptpages(cpu_tte, va_l1, va_l1_end, FALSE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++#endif
+ 
+ 	while (va_l1 < va_l1_end) {
++		cpu_l1_tte = arm_vm_l1_entry(cpu_tte, va_l1);
+ 		va_l2 = va_l1;
+ 
+ 		if (((va_l1 & ~ARM_TT_L1_OFFMASK) + ARM_TT_L1_SIZE) < va_l1) {
+@@ -2314,7 +2387,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		}
+ 
+ 		va_l1 = va_l2_end;
+-		cpu_l1_tte++;
+ 	}
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+@@ -2341,12 +2413,11 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 *   cover this address range:
+ 	 *   ((VM_MAX_KERNEL_ADDRESS & CPUWINDOWS_BASE_MASK) - PE_EARLY_BOOT_VA) to VM_MAX_KERNEL_ADDRESS
+ 	 */
+-	va_l1 = (VM_MAX_KERNEL_ADDRESS & CPUWINDOWS_BASE_MASK) - PE_EARLY_BOOT_VA;
++	va_l1 = ((VM_MAX_KERNEL_ADDRESS & CPUWINDOWS_BASE_MASK) - PE_EARLY_BOOT_VA) & ~ARM_TT_L2_OFFMASK;
+ 	va_l1_end = VM_MAX_KERNEL_ADDRESS;
+ 
+-	cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(va_l1, TCR_EL1_BOOT);
+-
+ 	while (va_l1 < va_l1_end) {
++		cpu_l1_tte = arm_vm_l1_entry(cpu_tte, va_l1);
+ 		va_l2 = va_l1;
+ 
+ 		if (((va_l1 & ~ARM_TT_L1_OFFMASK) + ARM_TT_L1_SIZE) < va_l1) {
+@@ -2376,7 +2447,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		}
+ 
+ 		va_l1 = va_l2_end;
+-		cpu_l1_tte++;
+ 	}
+ 
+ 
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+index 43b73c0..8fc5152 100644
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -299,6 +299,10 @@ main(int     argc,
+ #endif /* HAS_ARM_FEAT_SME */
+ 
+ 
++#if __ARM_HYBRID_4K_PG__
++	DECLARE("BOOTSTRAP_TABLE_SIZE_NUM", BOOTSTRAP_TABLE_SIZE);
++	DECLARE("ROPAGETABLE_SIZE_NUM", ROPAGETABLE_SIZE);
++#endif
+ 	DECLARE("PGBYTES", ARM_PGBYTES);
+ 	DECLARE("PGSHIFT", ARM_PGSHIFT);
+ 
+diff --git a/osfmk/arm64/loose_ends.c b/osfmk/arm64/loose_ends.c
+index 2f5845f..b708403 100644
+--- a/osfmk/arm64/loose_ends.c
++++ b/osfmk/arm64/loose_ends.c
+@@ -1126,7 +1126,7 @@ apply_func_phys(
+ 	}
+ 
+ 	/* Ensure we stay within a single page */
+-	if (((((uint32_t)dst64 & (ARM_PGBYTES - 1)) + bytes) > ARM_PGBYTES)) {
++	if (bytes > PAGE_SIZE - (dst64 & PAGE_MASK)) {
+ 		panic("%s alignment error: tried accessing addresses spanning more than one page %#llx %#lx",
+ 		    __FUNCTION__, dst64, bytes);
+ 	}
+diff --git a/osfmk/arm64/lowmem_vectors.c b/osfmk/arm64/lowmem_vectors.c
+index 0e77368..5db10b6 100644
+--- a/osfmk/arm64/lowmem_vectors.c
++++ b/osfmk/arm64/lowmem_vectors.c
+@@ -81,7 +81,11 @@ lowglo lowGlo __attribute__ ((aligned(PAGE_MAX_SIZE))) = {
+ 	.lgPmapMemStartAddr = -1,
+ 	.lgPmapMemEndAddr = -1,
+ 	.lgPmapMemFirstppnum = -1,
++#if __ARM_HYBRID_4K_PG__
++	.lgPageShift = PAGE_SHIFT,
++#else
+ 	.lgPageShift = ARM_PGSHIFT,
++#endif
+ 	.lgVmFirstPhys = -1,
+ 	.lgVmLastPhys = -1,
+ 	.lgPhysMapBase = -1,
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 07143d5..123cd81 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2038,52 +2038,37 @@ ml_static_protect(
+ 				break;
+ 			}
+ 
+-			pte_p = (pt_entry_t *)&((tt_entry_t*)(phystokv((*tte2) & ARM_TTE_TABLE_MASK)))[(((vaddr_cur) & ARM_TT_L3_INDEX_MASK) >> ARM_TT_L3_SHIFT)];
+-			ptmp = *pte_p;
+-
+-			if ((ptmp & ARM_PTE_HINT_MASK) && ((ptmp & (ARM_PTE_APMASK | ARM_PTE_PNXMASK | ARM_PTE_NXMASK)) != arm_prot)) {
+-				/*
+-				 * The contiguous hint is similar to a block mapping for ml_static_protect; if the existing
+-				 * protections do not match the desired protections, then we will fail (as we cannot update
+-				 * this mapping without updating other mappings as well).
+-				 */
+-				result = KERN_FAILURE;
++			pte_p = L3_TABLE_VA(tte2) + L3_TABLE_INDEX(vaddr_cur);
++			const pt_entry_t prot_mask = ARM_PTE_APMASK | ARM_PTE_PNXMASK | ARM_PTE_NXMASK;
++			/* Validate the whole VM page before changing any of its leaves. */
++			for (unsigned int i = 0; i < PAGE_RATIO; i++) {
++				ptmp = pte_p[i];
++				if ((ptmp & ARM_PTE_TYPE_MASK) != ARM_PTE_TYPE_VALID ||
++				    ((ptmp & ARM_PTE_HINT_MASK) && (ptmp & prot_mask) != arm_prot)) {
++					result = KERN_FAILURE;
++					break;
++				}
++			}
++			if (result != KERN_SUCCESS) {
+ 				break;
+ 			}
+-
+-			__unreachable_ok_push
+-			if (TEST_PAGE_RATIO_4) {
+-				{
+-					unsigned int    i;
+-					pt_entry_t      *ptep_iter;
+-
+-					ptep_iter = pte_p;
+-					for (i = 0; i < 4; i++, ptep_iter++) {
+-						/* Note that there is a hole in the HINT sanity checking here. */
+-						ptmp = *ptep_iter;
+-
+-						/* We only need to update the page tables if the protections do not match. */
+-						if ((ptmp & (ARM_PTE_APMASK | ARM_PTE_PNXMASK | ARM_PTE_NXMASK)) != arm_prot) {
+-							ptmp = (ptmp & ~(ARM_PTE_APMASK | ARM_PTE_PNXMASK | ARM_PTE_NXMASK)) | arm_prot;
+-							*ptep_iter = ptmp;
+-						}
+-					}
+-				}
+-			} else {
+-				ptmp = *pte_p;
+-				/* We only need to update the page tables if the protections do not match. */
+-				if ((ptmp & (ARM_PTE_APMASK | ARM_PTE_PNXMASK | ARM_PTE_NXMASK)) != arm_prot) {
+-					ptmp = (ptmp & ~(ARM_PTE_APMASK | ARM_PTE_PNXMASK | ARM_PTE_NXMASK)) | arm_prot;
+-					*pte_p = ptmp;
++			for (unsigned int i = 0; i < PAGE_RATIO; i++) {
++				ptmp = pte_p[i];
++				if ((ptmp & prot_mask) != arm_prot) {
++					pte_p[i] = (ptmp & ~prot_mask) | arm_prot;
+ 				}
+ 			}
+-			__unreachable_ok_pop
+ 		}
+ 	}
+ 
+ 	if (vaddr_cur > vaddr) {
+-		assert(((vaddr_cur - vaddr) & 0xFFFFFFFF00000000ULL) == 0);
+-		flush_mmu_tlb_region(vaddr, (uint32_t)(vaddr_cur - vaddr));
++		vm_size_t length = vaddr_cur - vaddr;
++		__builtin_arm_dsb(DSB_ISHST);
++		if (length > UINT32_MAX) {
++			flush_mmu_tlb();
++		} else {
++			flush_mmu_tlb_region(vaddr, (uint32_t)length);
++		}
+ 	}
+ 
+ 
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index f4d148b..6b4526f 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1067,6 +1067,7 @@
+  * TXSZ indicates the size of the range a TTBR covers.  Currently,
+  * we support the following:
+  *
++ * 4KB pages, half-page L0: 47 bit range (VMAPPLE).
+  * 4KB pages, full page L1: 39 bit range.
+  * 4KB pages, sub-page L1: 38 bit range.
+  * 16KB pages, full page L1: 47 bit range.
+@@ -1081,7 +1082,10 @@
+  * the kernel.
+  */
+ #endif /* __ARM_KERNEL_PROTECT__ */
+-#ifdef __ARM_16K_PG__
++#if __ARM_HYBRID_4K_PG__
++/* VA width follows the macOS ABI. Descriptor geometry still follows TG. */
++#define T0SZ_BOOT 17ULL
++#elif defined(__ARM_16K_PG__)
+ #if __ARM64_PMAP_SUBPAGE_L1__
+ #define T0SZ_BOOT 25ULL
+ #else /* !__ARM64_PMAP_SUBPAGE_L1__ */
+@@ -1100,7 +1104,9 @@
+ #endif /*__ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM */
+ 
+ #if HAS_ARM_INDEPENDENT_TNSZ
+-#ifdef __ARM_16K_PG__
++#if __ARM_HYBRID_4K_PG__
++#define T1SZ_BOOT 17ULL
++#elif defined(__ARM_16K_PG__)
+ #if __ARM64_PMAP_KERN_SUBPAGE_L1__
+ #define T1SZ_BOOT 25ULL
+ #else /* !__ARM64_PMAP_KERN_SUBPAGE_L1__ */
+@@ -1840,7 +1846,8 @@
+ #endif /* HAS_MTE */
+ 
+ /*
+- * ARM Page Granule
++ * ARM translation granule. TG, index masks, descriptor counts and contiguous
++ * hints follow this size even when a VM page contains four hardware leaves.
+  */
+ #ifdef __ARM_16K_PG__
+ #define ARM_PGSHIFT 14
+@@ -1915,7 +1922,13 @@
+ #endif /* __ARM_42BIT_PA_SPACE__ */
+ 
+ /* some sugar for getting pointers to page tables and entries */
++/* Only the root index is shortened by TxSZ. A child L1 always uses VA[38:30]. */
++#if __ARM_HYBRID_4K_PG__
++#define L0_TABLE_T1_INDEX(va, tcr) (((va) & ARM_PTE_T1_REGION_MASK(tcr)) >> ARM_TT_L0_SHIFT)
++#define L1_TABLE_T1_INDEX(va, tcr) (((va) & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT)
++#else
+ #define L1_TABLE_T1_INDEX(va, tcr) (((va) & ARM_PTE_T1_REGION_MASK(tcr)) >> ARM_TT_L1_SHIFT)
++#endif
+ #define L2_TABLE_INDEX(va) (((va) & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT)
+ #define L3_TABLE_INDEX(va) (((va) & ARM_TT_L3_INDEX_MASK) >> ARM_TT_L3_SHIFT)
+ 
+@@ -2046,10 +2059,17 @@
+ #define ARM_TT_TWIG_SHIFT      ARM_TT_L2_SHIFT
+ #define ARM_TT_TWIG_INDEX_MASK ARM_TT_L2_INDEX_MASK
+ 
++#if __ARM_HYBRID_4K_PG__
++#define ARM_TT_ROOT_SIZE       ARM_TT_L0_SIZE
++#define ARM_TT_ROOT_OFFMASK    ARM_TT_L0_OFFMASK
++#define ARM_TT_ROOT_SHIFT      ARM_TT_L0_SHIFT
++#define ARM_TT_ROOT_INDEX_MASK ARM_TT_L0_INDEX_MASK
++#else
+ #define ARM_TT_ROOT_SIZE       ARM_TT_L1_SIZE
+ #define ARM_TT_ROOT_OFFMASK    ARM_TT_L1_OFFMASK
+ #define ARM_TT_ROOT_SHIFT      ARM_TT_L1_SHIFT
+ #define ARM_TT_ROOT_INDEX_MASK ARM_TT_L1_INDEX_MASK
++#endif
+ 
+ /*
+  * 4KB granule size:
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 6aa6fe4..767e9d0 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -280,6 +280,7 @@ LEXT(LowExceptionVectorBase)
+ 	.align 12, 0
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
++#if !__ARM_HYBRID_4K_PG__
+ /*
+  * Provide a global symbol so that we can narrow the V=P mapping to cover
+  * this page during arm_vm_init.
+@@ -287,6 +288,7 @@ LEXT(LowExceptionVectorBase)
+ .align ARM_PGSHIFT
+ .globl EXT(bootstrap_instructions)
+ LEXT(bootstrap_instructions)
++#endif
+ 
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+ 	.align 2
+@@ -357,6 +359,68 @@ start_cpu:
+ 
+ 	b		common_start
+ 
++#if __ARM_HYBRID_4K_PG__
++/*
++ * Descend one level with the MMU off. x2 is the next free 4K table and
++ * x16 the exclusive end of the pool. x7-x10 are scratch.
++ */
++.macro bootstrap_child parent, index, child
++	add		x7, \parent, \index, lsl #TTE_SHIFT
++	ldr		\child, [x7]
++	cbnz	\child, 1f
++	cmp		x2, x16
++	b.hs	Lbootstrap_bad_geometry
++	mov		\child, x2
++	add		x2, x2, #ARM_PGBYTES
++	mov		x8, \child
++0:	stp		xzr, xzr, [x8], #16
++	cmp		x8, x2
++	b.lo	0b
++	orr		x9, \child, #ARM_TTE_BOOT_TABLE
++	str		x9, [x7]
++	b		2f
++1:	and		\child, \child, #ARM_TTE_TABLE_MASK
++2:
++.endmacro
++
++/*
++ * x0 VA, x4 PA, x5 exclusive end PA, x1 root. Share x2 across both
++ * calls. Full 2 MiB spans use blocks. Handle the DRAM edges with leaves.
++ */
++Lbootstrap_map:
++	cmp		x4, x5
++	b.hs	3f
++	ubfx	x6, x0, #ARM_TT_L0_SHIFT, #(64 - T1SZ_BOOT - ARM_TT_L0_SHIFT)
++	bootstrap_child x1, x6, x10
++	ubfx	x6, x0, #ARM_TT_L1_SHIFT, #(ARM_TT_L0_SHIFT - ARM_TT_L1_SHIFT)
++	bootstrap_child x10, x6, x11
++	ubfx	x6, x0, #ARM_TT_L2_SHIFT, #(ARM_TT_L1_SHIFT - ARM_TT_L2_SHIFT)
++	mov		x12, #ARM_TTE_BOOT_BLOCK_LOWER
++	orr		x12, x12, #ARM_TTE_BOOT_BLOCK_UPPER
++	orr		x12, x12, x4
++	tst		x4, #ARM_TT_L2_OFFMASK
++	b.ne	Lbootstrap_leaf
++	sub		x13, x5, x4
++	cmp		x13, #ARM_TT_L2_SIZE
++	b.lo	Lbootstrap_leaf
++	str		x12, [x11, x6, lsl #TTE_SHIFT]
++	mov		x13, #ARM_TT_L2_SIZE
++	b		Lbootstrap_next
++Lbootstrap_leaf:
++	bootstrap_child x11, x6, x10
++	ubfx	x6, x0, #ARM_TT_L3_SHIFT, #(ARM_TT_L2_SHIFT - ARM_TT_L3_SHIFT)
++	orr		x12, x12, #ARM_TTE_TYPE_TABLE // L3 page descriptor
++	str		x12, [x10, x6, lsl #TTE_SHIFT]
++	mov		x13, #ARM_PGBYTES
++Lbootstrap_next:
++	add		x0, x0, x13
++	add		x4, x4, x13
++	b		Lbootstrap_map
++3:	ret
++Lbootstrap_bad_geometry:
++	b		Lbootstrap_bad_geometry
++
++#else
+ /*
+  * create_l1_table_entry
+  *
+@@ -457,6 +521,7 @@ start_cpu:
+ 	b	3b
+ 2:
+ .endmacro
++#endif /* __ARM_HYBRID_4K_PG__ */
+ 
+ /*
+  * _start_first_cpu
+@@ -522,21 +587,15 @@ LEXT(start_first_cpu)
+ 	add		lr, lr, x22							// Convert to KVA
+ 	sub		lr, lr, x23
+ 
+-	/*
+-	 * Set up the bootstrap page tables with a single block entry for the V=P
+-	 * mapping, a single block entry for the trampolined kernel address (KVA),
+-	 * and all else invalid. This requires four pages:
+-	 *	Page 1 - V=P L1 table
+-	 *	Page 2 - V=P L2 table
+-	 *	Page 3 - KVA L1 table
+-	 *	Page 4 - KVA L2 table
+-	 */
+-
+-	// Invalidate all entries in the bootstrap page tables
+-	mov		x0, #(ARM_TTE_EMPTY)				// Load invalid entry template
+-	mov		x1, x25								// Start at V=P pagetable root
+-	mov		x2, #(TTE_PGENTRIES)				// Load number of entries per page
+-	lsl		x2, x2, #2							// Shift by 2 for num entries on 4 pages
++	// TTBR0 and TTBR1 roots occupy the first two consecutive hardware pages.
++	mov		x0, #(ARM_TTE_EMPTY)
++	mov		x1, x25
++	mov		x2, #(TTE_PGENTRIES)
++#if __ARM_HYBRID_4K_PG__
++	lsl		x2, x2, #1							// children are cleared on allocation
++#else
++	lsl		x2, x2, #2
++#endif
+ 
+ Linvalidate_bootstrap:							// do {
+ 	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
+@@ -572,6 +631,33 @@ Linvalidate_bootstrap:							// do {
+ 	add		x0, x0, x1							// base is kernel link address + slide
+ 
+ Lkernelcache_base_found:
++#if __ARM_HYBRID_4K_PG__
++	// Retain the prefix formerly accessible in the KC's first 32 MiB block.
++	and		x0, x0, #~ARM_16K_TT_L2_OFFMASK
++	cmp		x0, x23
++	csel	x14, x0, x23, hs
++	add		x5, x23, x24
++	and		x5, x5, #~ARM_PGMASK
++	eor		x6, x22, x23
++	tst		x6, #ARM_TT_L2_OFFMASK				// iBoot's linear VA/PA offsets must agree
++	b.ne	Lbootstrap_bad_geometry
++	tst		x14, #ARM_PGMASK
++	b.ne	Lbootstrap_bad_geometry
++	mov		x0, x14
++	mov		x4, x14
++	mov		x1, x25
++	add		x2, x25, #(2 * ARM_PGBYTES)
++	MOV64	x16, BOOTSTRAP_TABLE_SIZE_NUM
++	add		x16, x25, x16
++	mov		x19, lr
++	bl		Lbootstrap_map
++	sub		x0, x14, x23
++	add		x0, x0, x22
++	mov		x4, x14
++	add		x1, x25, #ARM_PGBYTES
++	bl		Lbootstrap_map
++	mov		lr, x19
++#else
+ 	/*
+ 	 * Adjust physical and virtual base addresses to account for physical
+ 	 * memory preceeding xnu Mach-O header
+@@ -620,6 +706,8 @@ Lkernelcache_base_found:
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
++#endif /* __ARM_HYBRID_4K_PG__ */
++
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
+@@ -642,6 +730,12 @@ Lkernelcache_base_found:
+  *	SP_EL1 - KVA of CPU's exception stack
+  *	TPIDRRO_EL0 - CPU number
+  */
++#if __ARM_HYBRID_4K_PG__
++	// Warm reset executes here with the MMU on until it branches to KVA.
++	.align ARM_PGSHIFT
++	.globl EXT(bootstrap_instructions)
++LEXT(bootstrap_instructions)
++#endif
+ common_start:
+ 
+ #if HAS_NEX_PG
+@@ -825,6 +919,10 @@ Ltrampoline:
+ 
+ 	// Branch to the trampoline
+ 	br		x0
++#if __ARM_HYBRID_4K_PG__
++	// Pad to the end of the single V=P page. A backwards .org is an assembly error.
++	.org common_start + ARM_PGBYTES, 0
++#endif
+ 
+ /*
+  * V=P to KVA trampoline.
+diff --git a/osfmk/kdp/ml/arm/kdp_vm.c b/osfmk/kdp/ml/arm/kdp_vm.c
+index 46c205c..c33bff6 100644
+--- a/osfmk/kdp/ml/arm/kdp_vm.c
++++ b/osfmk/kdp/ml/arm/kdp_vm.c
+@@ -143,10 +143,10 @@ kdp_machine_vm_read( mach_vm_address_t src, caddr_t dst, mach_vm_size_t len)
+ 				goto exit;
+ 			}
+ 
+-			cnt = ARM_PGBYTES - (cur_virt_src & PAGE_MASK); /* Get length left on
++			cnt = ARM_PGBYTES - (cur_virt_src & ARM_PGMASK); /* Get length left on
+ 			                                                 * page */
+-			if (cnt > (ARM_PGBYTES - (cur_virt_dst & PAGE_MASK))) {
+-				cnt = ARM_PGBYTES - (cur_virt_dst & PAGE_MASK);
++			if (cnt > (ARM_PGBYTES - (cur_virt_dst & ARM_PGMASK))) {
++				cnt = ARM_PGBYTES - (cur_virt_dst & ARM_PGMASK);
+ 			}
+ 
+ 			if (cnt > resid) {
+@@ -196,8 +196,8 @@ kdp_machine_phys_read(kdp_readphysmem64_req_t *rq, caddr_t dst, uint16_t lcpu __
+ 
+ 		/* Get length left on page */
+ 
+-		cnt_src = ARM_PGBYTES - (cur_phys_src & PAGE_MASK);
+-		cnt_dst = ARM_PGBYTES - (cur_phys_dst & PAGE_MASK);
++		cnt_src = ARM_PGBYTES - (cur_phys_src & ARM_PGMASK);
++		cnt_dst = ARM_PGBYTES - (cur_phys_dst & ARM_PGMASK);
+ 		if (cnt_src > cnt_dst) {
+ 			cnt = cnt_dst;
+ 		} else {
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index 8d11b54..2375250 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -42,7 +42,7 @@
+ #include <arm64/proc_reg.h>
+ #endif
+ 
+-#if defined(KERNEL_PRIVATE) && __ARM_16K_PG__
++#if defined(KERNEL_PRIVATE) && (__ARM_16K_PG__ || __ARM_HYBRID_4K_PG__)
+ #include <arm64/proc_reg.h>
+ #endif
+ 
+@@ -66,6 +66,9 @@ extern int PAGE_SHIFT_CONST;
+ 
+ #if defined(KERNEL_PRIVATE) && __ARM_16K_PG__
+ #define PAGE_SHIFT              ARM_PGSHIFT
++#elif defined(KERNEL_PRIVATE) && __ARM_HYBRID_4K_PG__
++/* 16 KiB VM pages over the 4 KiB hardware granule (PAGE_RATIO == 4). */
++#define PAGE_SHIFT              PAGE_MAX_SHIFT
+ #else
+ #define PAGE_SHIFT              PAGE_SHIFT_CONST
+ #endif
+diff --git a/osfmk/vm/vm_compressor_algorithms.c b/osfmk/vm/vm_compressor_algorithms.c
+index d6052b1..d16da92 100644
+--- a/osfmk/vm/vm_compressor_algorithms.c
++++ b/osfmk/vm/vm_compressor_algorithms.c
+@@ -243,11 +243,11 @@ WKdmD(WK_word* src_buf, WK_word* dest_buf, WK_word* scratch, unsigned int bytes,
+ #endif
+ 	WKdm_hv(src_buf);
+ #if defined(__arm64__)
+-#ifndef __ARM_16K_PG__
++#if !__ARM_16K_PG__ && !__ARM_HYBRID_4K_PG__
+ 	if (PAGE_SIZE == 4096) {
+ 		WKdm_decompress_4k(src_buf, dest_buf, scratch, bytes);
+ 	} else
+-#endif /* !____ARM_16K_PG__ */
++#endif
+ 	{
+ 		__unused uint64_t wdsstart;
+ 
+@@ -273,11 +273,11 @@ WKdmC(WK_word* src_buf, WK_word* dest_buf, WK_word* scratch,
+ 	(void)incomp_copy;
+ 	int wkcval;
+ #if defined(__arm64__)
+-#ifndef __ARM_16K_PG__
++#if !__ARM_16K_PG__ && !__ARM_HYBRID_4K_PG__
+ 	if (PAGE_SIZE == 4096) {
+ 		wkcval = WKdm_compress_4k(src_buf, dest_buf, scratch, limit);
+ 	} else
+-#endif /* !____ARM_16K_PG__ */
++#endif
+ 	{
+ 		__unused uint64_t wcswstart;
+ 
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index 34de1af..f6188bb 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3326,7 +3326,7 @@ kmem_init(
+ 
+ 	vm_map_will_allocate_early_map(&kernel_map);
+ #if defined(__arm64__)
+-	_Static_assert(VM_MAX_KERNEL_ADDRESS <= (UINTPTR_MAX - ARM_PGBYTES),
++	_Static_assert(VM_MAX_KERNEL_ADDRESS <= (UINTPTR_MAX - PAGE_MAX_MASK),
+ 	    "VM_MAX_KERNEL_ADDRESS will overflow if page-rounded");
+ 	kernel_map = vm_map_create_options(pmap_kernel(),
+ 	    VM_MIN_KERNEL_AND_KEXT_ADDRESS,
+diff --git a/pexpert/pexpert/arm64/VMAPPLE.h b/pexpert/pexpert/arm64/VMAPPLE.h
+index 08b3578..7cc9737 100644
+--- a/pexpert/pexpert/arm64/VMAPPLE.h
++++ b/pexpert/pexpert/arm64/VMAPPLE.h
+@@ -45,11 +45,16 @@
+ #define HAS_ARM_FEAT_PAN3         1
+ 
+ #define __ARM_PAN_AVAILABLE__     1
+-#define __ARM_16K_PG__            1
++/*
++ * Hybrid granule: 4 KiB hardware translation granule (TG0 = TG1 = 4 KiB,
++ * T0SZ = T1SZ = 17, four-level tables with an L0 root) under 16 KiB VM
++ * pages (PAGE_RATIO == 4).  The VM, userland and kexts keep 16 KiB pages;
++ * hosts without a 16 KiB stage-1 granule walk the tables natively.
++ */
++#define __ARM_HYBRID_4K_PG__      1
+ #define __ARM_RANGE_TLBI__        1
+ 
+ #define ARM_PARAMETERIZED_PMAP    1
+-#define __ARM_MIXED_PAGE_SIZE__   1
+ 
+ 
+ #include <pexpert/arm64/apple_arm64_common.h>
+diff --git a/san/memory/kasan-arm64.c b/san/memory/kasan-arm64.c
+index 8dfada7..8c00989 100644
+--- a/san/memory/kasan-arm64.c
++++ b/san/memory/kasan-arm64.c
+@@ -232,6 +232,13 @@ kasan_arm64_pte_map(vm_offset_t shadow_base, uint64_t *base, uint8_t options)
+ 	bool early = options & KASAN_ARM64_NO_PHYSMAP;
+ 	uint64_t *pte;
+ 
++#if __ARM_HYBRID_4K_PG__
++	pte = base + L0_TABLE_T1_INDEX(shadow_base, TCR_EL1_BOOT);
++	if (!(*pte & ARM_TTE_VALID)) {
++		*pte = kasan_arm64_alloc_zero_page(early) | ARM_TTE_BOOT_TABLE;
++	}
++	base = (uint64_t *)kasan_arm64_phystokv(*pte & ARM_TTE_TABLE_MASK, early);
++#endif
+ 	/* lookup L1 entry */
+ 	pte = kasan_arm64_lookup_l1(base, shadow_base);
+ #if CONFIG_SPTM
+@@ -519,6 +526,13 @@ kasan_is_shadow_mapped(uintptr_t shadowp)
+ 	assert(shadowp >= KASAN_SHADOW_MIN);
+ 	assert(shadowp < KASAN_SHADOW_MAX);
+ 
++#if __ARM_HYBRID_4K_PG__
++	pte = base + L0_TABLE_T1_INDEX(shadowp, TCR_EL1_BOOT);
++	if (!(*pte & ARM_TTE_VALID)) {
++		return false;
++	}
++	base = (uint64_t *)phystokv(*pte & ARM_TTE_TABLE_MASK);
++#endif
+ 	/* lookup L1 entry */
+ 	pte = kasan_arm64_lookup_l1(base, shadowp);
+ 	if (!(*pte & ARM_TTE_VALID)) {
