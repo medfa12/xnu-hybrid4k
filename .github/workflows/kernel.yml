@@ -59,13 +59,13 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          bash -x build.sh 2>&1 | tee build-${{ matrix.variant }}.log
+          bash build.sh > build-${{ matrix.variant }}.log 2>&1 || (tail -200 build-${{ matrix.variant }}.log; exit 1)
 
       - name: Collect
         if: always()
         run: |
           mkdir -p out
-          cp build-${{ matrix.variant }}.log out/ || true
+          gzip -c build-${{ matrix.variant }}.log > out/build-${{ matrix.variant }}.log.gz || true
           cp fakeroot/System/Library/Kernels/kernel.* out/ 2>/dev/null || true
           grep -n -E "error:|Error [0-9]+|static_assert|#error" build-${{ matrix.variant }}.log | head -400 > out/errors-${{ matrix.variant }}.txt || true
           (cd out && shasum -a 256 * > SHA256SUMS) || true
