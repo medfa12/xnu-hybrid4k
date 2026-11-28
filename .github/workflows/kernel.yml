@@ -56,6 +56,11 @@ jobs:
           cp hybrid-patches/*.patch patches/26.5/
           ls -l patches/26.5
 
+      - name: Toolchain page-granule predefines
+        run: |
+          xcrun clang -arch arm64e -dM -E -x c /dev/null | grep -i -E 'PG__|16K|PAGE' || echo "no page-granule predefines"
+          xcrun clang -arch arm64e -mkernel -dM -E -x c /dev/null | grep -i -E 'PG__|16K|PAGE' || echo "no page-granule predefines (-mkernel)"
+
       - name: Build
         run: |
           set -o pipefail
@@ -65,6 +70,12 @@ jobs:
         if: always() && matrix.variant == 'hybrid'
         run: |
           grep -q '__ARM_HYBRID_4K_PG__' xnu/pexpert/pexpert/arm64/VMAPPLE.h || { echo "hybrid patch was NOT applied"; exit 1; }
+          K=$(ls fakeroot/System/Library/Kernels/kernel.development.vmapple 2>/dev/null || true)
+          if [ -n "$K" ]; then
+            # The hybrid start code programs TG0=4K/TG1=4K: movk #0x2511 (0xf284a221) must appear, the 16K #0xa511 (0xf294a221) must not.
+            xxd -p "$K" | tr -d '
+' | grep -q '21a284f2' && echo "4K TCR immediate present" || { echo "4K TCR immediate MISSING"; exit 1; }
+          fi
           zcat -f build-hybrid.log | grep -E "zz_hybrid_4k_granule" | head -5 || true
 
       - name: Collect

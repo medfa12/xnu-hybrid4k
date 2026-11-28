@@ -949,10 +949,20 @@ index 07143d5..123cd81 100644
  
  
 diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
-index f4d148b..6b4526f 100644
+index f4d148b..27f739a 100644
 --- a/osfmk/arm64/proc_reg.h
 +++ b/osfmk/arm64/proc_reg.h
-@@ -1067,6 +1067,7 @@
+@@ -949,6 +949,9 @@
+ #define TCR_TG0_GRANULE_64KB    (1ULL << TCR_TG0_GRANULE_SHIFT)
+ #define TCR_TG0_GRANULE_16KB    (2ULL << TCR_TG0_GRANULE_SHIFT)
+ 
++#if __ARM_HYBRID_4K_PG__ && defined(__ARM_16K_PG__)
++#error "hybrid 4 KiB granule build sees __ARM_16K_PG__"
++#endif
+ #if __ARM_16K_PG__
+ #define TCR_TG0_GRANULE_SIZE    (TCR_TG0_GRANULE_16KB)
+ #else
+@@ -1067,6 +1070,7 @@
   * TXSZ indicates the size of the range a TTBR covers.  Currently,
   * we support the following:
   *
@@ -960,7 +970,7 @@ index f4d148b..6b4526f 100644
   * 4KB pages, full page L1: 39 bit range.
   * 4KB pages, sub-page L1: 38 bit range.
   * 16KB pages, full page L1: 47 bit range.
-@@ -1081,7 +1082,10 @@
+@@ -1081,7 +1085,10 @@
   * the kernel.
   */
  #endif /* __ARM_KERNEL_PROTECT__ */
@@ -972,7 +982,7 @@ index f4d148b..6b4526f 100644
  #if __ARM64_PMAP_SUBPAGE_L1__
  #define T0SZ_BOOT 25ULL
  #else /* !__ARM64_PMAP_SUBPAGE_L1__ */
-@@ -1100,7 +1104,9 @@
+@@ -1100,7 +1107,9 @@
  #endif /*__ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM */
  
  #if HAS_ARM_INDEPENDENT_TNSZ
@@ -983,7 +993,7 @@ index f4d148b..6b4526f 100644
  #if __ARM64_PMAP_KERN_SUBPAGE_L1__
  #define T1SZ_BOOT 25ULL
  #else /* !__ARM64_PMAP_KERN_SUBPAGE_L1__ */
-@@ -1840,7 +1846,8 @@
+@@ -1840,7 +1849,8 @@
  #endif /* HAS_MTE */
  
  /*
@@ -993,7 +1003,7 @@ index f4d148b..6b4526f 100644
   */
  #ifdef __ARM_16K_PG__
  #define ARM_PGSHIFT 14
-@@ -1915,7 +1922,13 @@
+@@ -1915,7 +1925,13 @@
  #endif /* __ARM_42BIT_PA_SPACE__ */
  
  /* some sugar for getting pointers to page tables and entries */
@@ -1007,7 +1017,7 @@ index f4d148b..6b4526f 100644
  #define L2_TABLE_INDEX(va) (((va) & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT)
  #define L3_TABLE_INDEX(va) (((va) & ARM_TT_L3_INDEX_MASK) >> ARM_TT_L3_SHIFT)
  
-@@ -2046,10 +2059,17 @@
+@@ -2046,10 +2062,17 @@
  #define ARM_TT_TWIG_SHIFT      ARM_TT_L2_SHIFT
  #define ARM_TT_TWIG_INDEX_MASK ARM_TT_L2_INDEX_MASK
  
@@ -1318,10 +1328,10 @@ index 34de1af..f6188bb 100644
  	kernel_map = vm_map_create_options(pmap_kernel(),
  	    VM_MIN_KERNEL_AND_KEXT_ADDRESS,
 diff --git a/pexpert/pexpert/arm64/VMAPPLE.h b/pexpert/pexpert/arm64/VMAPPLE.h
-index 08b3578..7cc9737 100644
+index 08b3578..79b6e2d 100644
 --- a/pexpert/pexpert/arm64/VMAPPLE.h
 +++ b/pexpert/pexpert/arm64/VMAPPLE.h
-@@ -45,11 +45,16 @@
+@@ -45,11 +45,19 @@
  #define HAS_ARM_FEAT_PAN3         1
  
  #define __ARM_PAN_AVAILABLE__     1
@@ -1333,6 +1343,9 @@ index 08b3578..7cc9737 100644
 + * hosts without a 16 KiB stage-1 granule walk the tables natively.
 + */
 +#define __ARM_HYBRID_4K_PG__      1
++/* The toolchain may predefine the 16 KiB hardware granule; the hybrid
++ * selects 4 KiB TG/descriptor geometry everywhere (TCR, ARM_PGSHIFT). */
++#undef  __ARM_16K_PG__
  #define __ARM_RANGE_TLBI__        1
  
  #define ARM_PARAMETERIZED_PMAP    1
