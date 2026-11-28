@@ -26,10 +26,10 @@ index 69219cc..6d74c05 100644
  #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
  #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
-index e37762b..22b4f69 100644
+index e37762b..1883adc 100644
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
-@@ -1151,8 +1151,17 @@ LD_KERNEL_LIBS	   = -lcc_kext
+@@ -1151,8 +1151,18 @@ LD_KERNEL_LIBS	   = -lcc_kext
  LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel
  
  # Link binary support library
@@ -40,9 +40,10 @@ index e37762b..22b4f69 100644
 -        LDFLAGS_KERNEL_ONLY += -rdynamic -Wl,-force_load,$(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a
 +BOARD_LIB_SRC := $(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a
 +BOARD_LIB_NOS := $(OBJROOT)/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).closed-only.a
-+BOARD_LIB_SOURCE_MEMBERS := caches_asm.o pinst.o cswitch.o pmap.o pmap_cs.o pmap_data.o pmap_iommu.o \n	pmap_misc.o pmap_ppl_interface.o pcb.o locore.o gxf_exceptions.o machine_routines_asm.o \n	machine_routines_apple.o start.o
++BOARD_LIB_SOURCE_MEMBERS := caches_asm.o pinst.o cswitch.o pmap.o pmap_cs.o pmap_data.o pmap_iommu.o pmap_misc.o pmap_ppl_interface.o pcb.o locore.o gxf_exceptions.o machine_routines_asm.o machine_routines_apple.o start.o
 +ifneq ($(wildcard $(BOARD_LIB_SRC)),)
-+$(shell [ -f "$(BOARD_LIB_NOS)" ] || { mkdir -p "$(OBJROOT)" && cp -f "$(BOARD_LIB_SRC)" "$(BOARD_LIB_NOS).tmp" && \n	ar d "$(BOARD_LIB_NOS).tmp" $(BOARD_LIB_SOURCE_MEMBERS) && ranlib "$(BOARD_LIB_NOS).tmp" && mv -f "$(BOARD_LIB_NOS).tmp" "$(BOARD_LIB_NOS)"; })
++BOARD_LIB_FILTER_LOG := $(shell sh -c 'L="$(BOARD_LIB_NOS)"; [ -f "$$L" ] && { echo present; exit 0; }; mkdir -p "$$(dirname "$$L")" || exit 0; cp -f "$(BOARD_LIB_SRC)" "$$L.tmp" || { echo copy-failed; exit 0; }; for m in $(BOARD_LIB_SOURCE_MEMBERS); do /usr/bin/ar d "$$L.tmp" "$$m" >/dev/null 2>&1 || echo "keep:$$m" >&2; done; /usr/bin/ranlib "$$L.tmp" >/dev/null 2>&1; mv -f "$$L.tmp" "$$L" && echo created' 2>&1)
++$(info board library filter: $(BOARD_LIB_FILTER_LOG) -> $(BOARD_LIB_NOS))
 +        LDFLAGS_KERNEL_ONLY += -rdynamic -Wl,-force_load,$(BOARD_LIB_NOS)
 +endif
  endif
