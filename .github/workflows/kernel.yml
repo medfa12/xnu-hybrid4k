@@ -73,8 +73,7 @@ jobs:
           K=$(ls fakeroot/System/Library/Kernels/kernel.development.vmapple 2>/dev/null || true)
           if [ -n "$K" ]; then
             # The hybrid start code programs TG0=4K/TG1=4K: movk #0x2511 (0xf284a221) must appear, the 16K #0xa511 (0xf294a221) must not.
-            xxd -p "$K" | tr -d '
-' | grep -q '21a284f2' && echo "4K TCR immediate present" || { echo "4K TCR immediate MISSING"; exit 1; }
+            xxd -p "$K" | tr -d '\n' | grep -q '21a284f2' && echo "4K TCR immediate present" || { echo "4K TCR immediate MISSING"; exit 1; }
           fi
           zcat -f build-hybrid.log | grep -E "zz_hybrid_4k_granule" | head -5 || true
 
