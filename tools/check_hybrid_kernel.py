@@ -9,8 +9,14 @@ from pathlib import Path
 
 def symbols(kernel, nm):
     output = subprocess.check_output([nm, "-n", kernel], text=True)
-    return {name: int(address, 16) for address, name in
-            re.findall(r"^([0-9a-fA-F]+)\s+[Tt]\s+(\S+)$", output, re.MULTILINE)}
+    # Darwin nm reports __TEXT_EXEC,__text as S and ordinary __TEXT,__text as T.
+    # read_code subsequently requires actual disassembled instructions at the address.
+    names = {name: int(address, 16) for address, name in
+             re.findall(r"^([0-9a-fA-F]+)\s+[TtSs]\s+(\S+)$", output, re.MULTILINE)}
+    for required in ("_start_first_cpu", "_fiq_context_init"):
+        if required not in names:
+            raise ValueError(f"missing linked symbol {required}")
+    return names
 
 
 def read_code(kernel, objdump, start, end):
