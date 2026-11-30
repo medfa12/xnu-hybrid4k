@@ -97,12 +97,15 @@ jobs:
         if: always() && matrix.variant == 'hybrid'
         run: |
           grep -q '__ARM_HYBRID_4K_PG__' xnu/pexpert/pexpert/arm64/VMAPPLE.h || { echo "hybrid patch was NOT applied"; exit 1; }
-          K=$(ls fakeroot/System/Library/Kernels/kernel.development.vmapple 2>/dev/null || true)
-          if [ -n "$K" ]; then
-            # The hybrid start code programs TG0=4K/TG1=4K: movk #0x2511 (0xf284a221) must appear, the 16K #0xa511 (0xf294a221) must not.
-            xxd -p "$K" | tr -d '\n' | grep -q '21a284f2' && echo "4K TCR immediate present" || { echo "4K TCR immediate MISSING"; exit 1; }
-          fi
           zcat -f build-hybrid.log | grep -E "zz_hybrid_4k_granule" | head -5 || true
+
+      - name: Verify linked hybrid bootstrap and FIQ initialization
+        if: success() && matrix.variant == 'hybrid'
+        run: |
+          set -o pipefail
+          K="fakeroot/System/Library/Kernels/kernel.$(echo "$KERNEL_CONFIG" | tr '[:upper:]' '[:lower:]').vmapple"
+          mkdir -p out
+          python3 tools/check_hybrid_kernel.py "$K" --nm "$(xcrun -f nm)" --objdump "$(xcrun -f llvm-objdump)" | tee out/hybrid-kernel-check.json
 
       - name: Collect
         if: always()
